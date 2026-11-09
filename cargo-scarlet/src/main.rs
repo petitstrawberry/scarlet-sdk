@@ -2,6 +2,7 @@ mod app;
 mod cache;
 mod composition;
 mod image;
+mod inputs;
 mod kernel;
 mod model;
 mod source;
@@ -34,6 +35,18 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Resolve artifact inputs without building packages or images.
+    Resolve {
+        #[command(flatten)]
+        args: ArtifactArgs,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Compose prebuilt inputs; never build packages, fetch during composition, or run hooks.
+    Compose {
+        #[command(flatten)]
+        args: ArtifactArgs,
+    },
     App {
         #[command(subcommand)]
         command: app::AppCommands,
@@ -134,6 +147,34 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(clap::Args, Debug)]
+struct ArtifactArgs {
+    #[arg(long)]
+    project: PathBuf,
+    /// Writable directory separate from the source project.
+    #[arg(long)]
+    work_dir: PathBuf,
+    #[arg(long)]
+    target: Option<String>,
+    #[arg(long = "image")]
+    images: Vec<String>,
+    /// Versioned JSON mapping source identities to materialized local inputs.
+    #[arg(long)]
+    inputs: Option<PathBuf>,
+    /// Supply an external input as IDENTITY=ABSOLUTE_PATH (repeatable).
+    #[arg(long = "bind", conflicts_with = "frozen")]
+    bindings: Vec<String>,
+    #[arg(long)]
+    no_fetch: bool,
+    /// Require every consumed input in --inputs and leave locks unchanged.
+    #[arg(long, requires = "inputs")]
+    frozen: bool,
+    #[arg(long)]
+    kernel_elf: Option<PathBuf>,
+    #[arg(long)]
+    limine_efi: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -845,6 +886,8 @@ fn run() -> Result<(), String> {
         })
         .transpose()?;
     match cli.command {
+        Commands::Resolve { args, output } => artifact_operation(args, Some(output)),
+        Commands::Compose { args } => artifact_operation(args, None),
         Commands::App { command } => app::run(command),
         Commands::Check {
             project,
@@ -998,6 +1041,101 @@ fn run() -> Result<(), String> {
             let project = normalize_project_path(&project)?;
             cache::clean(&project, dry_run)
         }
+    }
+}
+
+fn artifact_operation(args: ArtifactArgs, output: Option<PathBuf>) -> Result<(), String> {
+    let project = fs::canonicalize(&args.project)
+        .map_err(|e| format!("resolve project {}: {e}", args.project.display()))?;
+    let work = inputs::writable_path(&args.work_dir)?;
+    if work.starts_with(&project) || project.starts_with(&work) {
+        return Err("--work-dir must not overlap the source project".into());
+    }
+    fs::create_dir_all(&work)
+        .map_err(|e| format!("create work directory {}: {e}", work.display()))?;
+    // Writable staging has one owner even though source projects are read-only.
+    let _guard = cache::ProjectLock::maintenance(&work)
+        .map_err(|e| format!("lock work directory {}: {e}", work.display()))?;
+    let mut supplied = inputs::read(args.inputs.as_deref())?;
+    for binding in &args.bindings {
+        let (identity, path) = binding
+            .rsplit_once('=')
+            .ok_or("--bind requires IDENTITY=ABSOLUTE_PATH")?;
+        let path = PathBuf::from(path);
+        if identity.is_empty() || !path.is_absolute() {
+            return Err("--bind requires a nonempty identity and absolute path".into());
+        }
+        let path = fs::canonicalize(&path)
+            .map_err(|e| format!("resolve binding {}: {e}", path.display()))?;
+        let revision = if identity.starts_with("git:") {
+            Some(identity.rsplit_once("#rev:").map(|(_, rev)| rev)
+                .filter(|rev| is_full_git_commit_id(rev))
+                .ok_or("Git --bind requires #rev:<full-commit>; use --inputs for branch/tag bindings")?.to_string())
+        } else {
+            None
+        };
+        supplied.inputs.insert(
+            identity.into(),
+            inputs::Input {
+                sha256: inputs::digest(&path)?,
+                path,
+                revision,
+            },
+        );
+    }
+    let mut resolver =
+        inputs::Resolver::new(supplied, &work, args.no_fetch || args.frozen, args.frozen);
+    let kernel = args
+        .kernel_elf
+        .as_ref()
+        .map(|p| resolver.file(&p.display().to_string(), &project))
+        .transpose()?
+        .unwrap_or_default();
+    let artifacts = resolver
+        .resolve(
+            &project,
+            args.target.as_deref(),
+            &args.images,
+            args.limine_efi.as_deref(),
+        )
+        .map_err(|e| format!("resolve artifact inputs: {e}"))?;
+    artifacts.validate(&artifacts.expanded, &work, &kernel)?;
+    if let Some(output) = output {
+        let output = inputs::writable_path(&output)?;
+        if args.frozen
+            && args
+                .inputs
+                .as_ref()
+                .is_some_and(|p| inputs::writable_path(p).ok().as_ref() == Some(&output))
+        {
+            return Err("--frozen cannot overwrite its input bindings".into());
+        }
+        if output.starts_with(&project) {
+            return Err("resolved inputs output must be outside the source project".into());
+        }
+        if artifacts.bindings.inputs.values().any(|input| {
+            output == input.path || (input.path.is_dir() && output.starts_with(&input.path))
+        }) {
+            return Err("resolved inputs output overlaps an input".into());
+        }
+        fs::write(
+            &output,
+            serde_json::to_vec_pretty(&artifacts.bindings).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("write resolved inputs {}: {e}", output.display()))
+    } else {
+        compose_images(
+            &work,
+            &artifacts.expanded,
+            ImageComposition {
+                target_triple: artifacts.target.clone(),
+                release: false,
+                kernel_elf: kernel,
+                existing_lock: load_lock(&work),
+                selected: !args.images.is_empty(),
+                artifacts: Some(&artifacts),
+            },
+        )
     }
 }
 

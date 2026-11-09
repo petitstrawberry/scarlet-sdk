@@ -6,6 +6,10 @@ Cargo and script build layers are deprecated and retain their existing build,
 cache, and environment behavior during migration. Prefer externally built
 artifacts. See the [redesign proposal](docs/sdk-redesign.md).
 
+For external build systems, use [artifact resolution and composition](docs/artifact-composition.md):
+`resolve` records local input bindings and `compose` generates images in a separate
+work directory. The flake exports `lib.mkImage` for Nix callers.
+
 ## Installing
 
 ```bash

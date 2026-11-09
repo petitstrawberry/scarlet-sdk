@@ -335,6 +335,10 @@ pub(crate) struct PluginRequest<'a> {
 
 #[derive(Serialize)]
 pub(crate) struct PluginRequestSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) limine_efi: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub(crate) no_fetch: bool,
     pub(crate) cmdline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dtb: Option<String>,

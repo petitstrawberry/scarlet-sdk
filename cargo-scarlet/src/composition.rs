@@ -1067,9 +1067,18 @@ pub(crate) fn apply_archive_layer(
     layer_locks: &mut Vec<LayerLock>,
 ) -> Result<(), String> {
     let archive_path = fetch_archive_by_sha256(&archive.url, &archive.sha256, cache_dir)?;
+    apply_local_archive_layer(archive, &archive_path, staging_dir, layer_locks)
+}
+
+pub(crate) fn apply_local_archive_layer(
+    archive: &ResolvedArchive,
+    archive_path: &Path,
+    staging_dir: &Path,
+    layer_locks: &mut Vec<LayerLock>,
+) -> Result<(), String> {
     let dest_root = archive_destination(staging_dir, &archive.to)?;
     extract_archive_safe(
-        &archive_path,
+        archive_path,
         archive.format.clone(),
         archive.strip_components,
         &dest_root,

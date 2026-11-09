@@ -50,13 +50,61 @@ pub(crate) fn build_manifest_image(
         }
     };
 
-    let images_dir = project.join(".scarlet/images");
-    fs::create_dir_all(&images_dir)
-        .map_err(|e| format!("failed to create {}: {e}", images_dir.display()))?;
-
     let bsp = manifest_bsp_config(&expanded.manifest, project)?;
     let build_target = target.as_deref().unwrap_or(&bsp.build_target);
     let target_triple = target_triple_from_build_target(build_target)?;
+    resolve_git_sources(&mut expanded, project, &existing_lock)?;
+    compose_images(
+        project,
+        &expanded,
+        ImageComposition {
+            target_triple,
+            release,
+            kernel_elf,
+            existing_lock,
+            selected: !selected.is_empty(),
+            artifacts: None,
+        },
+    )
+}
+
+pub(crate) struct ImageComposition<'a> {
+    pub target_triple: String,
+    pub release: bool,
+    pub kernel_elf: PathBuf,
+    pub existing_lock: ImageLock,
+    pub selected: bool,
+    pub artifacts: Option<&'a inputs::ResolvedArtifacts>,
+}
+
+/// All acquisition/build operations stay in the caller for artifact composition.
+pub(crate) fn compose_images(
+    project: &Path,
+    expanded: &ExpandedManifest,
+    options: ImageComposition<'_>,
+) -> Result<(), String> {
+    let ImageComposition {
+        target_triple,
+        release,
+        kernel_elf,
+        existing_lock,
+        selected,
+        artifacts,
+    } = options;
+    if let Some(inputs) = artifacts {
+        inputs.validate(expanded, project, &kernel_elf)?;
+        if expanded
+            .manifest
+            .images
+            .values()
+            .any(|cfg| cfg.format.as_deref() == Some("limine-uefi"))
+        {
+            verify_limine_artifact_plugin()?;
+        }
+    }
+    let images_dir = project.join(".scarlet/images");
+    fs::create_dir_all(&images_dir)
+        .map_err(|e| format!("failed to create {}: {e}", images_dir.display()))?;
     let profile = if release { "release" } else { "debug" };
 
     let raw_arch = target_triple.split('-').next().unwrap_or("unknown");
@@ -74,8 +122,7 @@ pub(crate) fn build_manifest_image(
 
     let build_order = topo_sort_images(&expanded.manifest.images)?;
 
-    resolve_git_sources(&mut expanded, project, &existing_lock)?;
-    let mut new_lock = if selected.is_empty() {
+    let mut new_lock = if !selected {
         ImageLock::default()
     } else {
         existing_lock.clone()
@@ -118,6 +165,11 @@ pub(crate) fn build_manifest_image(
                 for layer in &resolved.layers {
                     match layer {
                         ResolvedLayer::Copy(file) => {
+                            if artifacts.is_some() {
+                                let destination = archive_destination(&staging_dir, &file.to)?;
+                                ensure_no_symlink_ancestors(&staging_dir, &destination)?;
+                                check_not_symlink(&destination)?;
+                            }
                             apply_copy_layer(
                                 file,
                                 &staging_dir,
@@ -128,12 +180,22 @@ pub(crate) fn build_manifest_image(
                             )?;
                         }
                         ResolvedLayer::Archive(archive) => {
-                            apply_archive_layer(
-                                archive,
-                                &staging_dir,
-                                &cache_dir,
-                                &mut layer_locks,
-                            )?;
+                            if let Some(inputs) = artifacts {
+                                let path = inputs.archive_path(archive)?;
+                                apply_local_archive_layer(
+                                    archive,
+                                    path,
+                                    &staging_dir,
+                                    &mut layer_locks,
+                                )?;
+                            } else {
+                                apply_archive_layer(
+                                    archive,
+                                    &staging_dir,
+                                    &cache_dir,
+                                    &mut layer_locks,
+                                )?;
+                            }
                         }
                         ResolvedLayer::Package(pkg) => {
                             let prev_pkg =
@@ -172,6 +234,10 @@ pub(crate) fn build_manifest_image(
                         ResolvedLayer::Image { source, to } => {
                             let from_staging = project.join(format!(".scarlet/staging/{}", source));
                             let dest = staging_dir.join(to.trim_start_matches('/'));
+                            if artifacts.is_some() {
+                                ensure_no_symlink_ancestors(&staging_dir, &dest)?;
+                                check_not_symlink(&dest)?;
+                            }
                             if from_staging.is_dir() {
                                 copy_dir_recursive(&from_staging, &dest)?;
                             } else {
@@ -183,7 +249,11 @@ pub(crate) fn build_manifest_image(
                     }
                 }
 
-                let staging_hash = sha256_dir(&staging_dir)?;
+                let staging_hash = if artifacts.is_some() {
+                    inputs::digest(&staging_dir)?
+                } else {
+                    sha256_dir(&staging_dir)?
+                };
                 let image_hash = image_content_hash(
                     format,
                     &staging_hash,
@@ -311,7 +381,7 @@ pub(crate) fn build_manifest_image(
                     .map(|dtb| resolve_path(project, dtb));
                 let packages =
                     plugin_packages_from_layers(project, &expanded.manifest.images, resolved)?;
-                let limine_hash = limine_image_hash(
+                let mut limine_hash = limine_image_hash(
                     &section_cfg.cmdline,
                     &kernel_elf,
                     &initramfs_path,
@@ -319,6 +389,12 @@ pub(crate) fn build_manifest_image(
                     &packages,
                 )?;
 
+                if let Some(efi) = artifacts.and_then(|v| v.limine_efi.as_deref()) {
+                    limine_hash = format!(
+                        "sha256:{:x}",
+                        Sha256::digest(format!("{limine_hash}\n{}", sha256_file(efi)?))
+                    );
+                }
                 let existing_section_lock = existing_lock.sections.get(&section_name);
                 if image_output_is_current(
                     project,
@@ -350,6 +426,10 @@ pub(crate) fn build_manifest_image(
                     initramfs: Some(initramfs_path.display().to_string()),
                     output: output_path.display().to_string(),
                     section: PluginRequestSection {
+                        limine_efi: artifacts
+                            .and_then(|v| v.limine_efi.as_ref())
+                            .map(|p| p.display().to_string()),
+                        no_fetch: artifacts.is_some(),
                         cmdline: Some(section_cfg.cmdline.clone()),
                         dtb: dtb_path.as_ref().map(|path| path.display().to_string()),
                         packages,
@@ -388,7 +468,13 @@ pub(crate) fn build_manifest_image(
         "cargo-scarlet: saving lock with {} sections",
         new_lock.sections.len()
     );
+    if artifacts.is_some_and(|v| v.frozen) {
+        return Ok(());
+    }
     save_lock(project, &new_lock)?;
+    if artifacts.is_some() {
+        return Ok(());
+    }
     run_post_image_hook(
         project,
         expanded.manifest.hooks.post_image.as_ref(),
@@ -396,5 +482,23 @@ pub(crate) fn build_manifest_image(
         profile,
     )?;
 
+    Ok(())
+}
+
+/// Older plugins ignore unknown JSON fields; negotiate before sending no-fetch work.
+fn verify_limine_artifact_plugin() -> Result<(), String> {
+    let output = Command::new("cargo-scarlet-plugin-limine")
+        .arg("--capabilities")
+        .output()
+        .map_err(|e| format!("cannot query Limine plugin capabilities: {e}"))?;
+    let capabilities: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_default();
+    if !output.status.success()
+        || capabilities["artifact_protocol"] != 1
+        || capabilities["resolved_efi"] != true
+        || capabilities["no_fetch"] != true
+    {
+        return Err("Limine artifact composition requires a matching plugin with resolved-EFI/no-fetch support".into());
+    }
     Ok(())
 }

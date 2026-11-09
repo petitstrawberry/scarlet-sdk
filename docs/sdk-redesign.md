@@ -2,7 +2,7 @@
 
 Draft v0.2 — 2026-11-09. Design proposal, not an implemented CLI contract.
 The [current tooling contract](1.0-contract.md) describes existing behavior.
-This draft incorporates a deprecated host-Cargo compatibility path. The SDK
+This draft retains deprecated Cargo and script compatibility paths. The SDK
 release version and manifest schema version will be selected separately.
 
 ## Purpose and ownership
@@ -182,7 +182,15 @@ Cargo and script builds issue deprecation warnings and preserve their original
 execution, environment, artifact lookup, output reuse, and cache behavior.
 The attempted host-environment/artifact-discovery rewrite has been reverted.
 
-Strict `image build`, resolved-input bindings, frozen/no-fetch modes, read-only
-source builds, separate Nix kernel/image derivations, and bitwise image
-reproducibility remain subsequent work. The composition module is not yet a
-network-free API. No board boot or Nix derivation validation is claimed here.
+Artifact-based operations now use `resolve` and `compose`; the proposed
+`image build` spelling has not been introduced. See the
+[implemented interface](artifact-composition.md). Resolved inputs are recorded
+in a separate versioned JSON file. Both operations accept external bindings and
+a work directory outside read-only project sources. Frozen/no-fetch modes,
+local archive composition, prebuilt app inputs, and supplied Limine EFI loaders
+are supported. `lib.mkImage` integrates this flow with an external Nix package.
+
+Kernel build isolation for read-only source trees, separate reference-project
+kernel/userspace derivations, distribution-wide bundle migration, and deterministic
+ext2/FAT/GPT metadata remain later migration work. The legacy CLI and its
+Cargo/script behavior remain available while those consumers migrate.

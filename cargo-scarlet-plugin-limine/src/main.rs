@@ -32,6 +32,11 @@ struct Cli {
     limine_version: String,
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Use a prebuilt EFI loader instead of acquiring Limine sources.
+    #[arg(long)]
+    limine_efi: Option<PathBuf>,
+    #[arg(long)]
+    no_fetch: bool,
     #[arg(skip)]
     packages: Vec<PackageFile>,
 }
@@ -47,6 +52,10 @@ struct PluginRequest {
 
 #[derive(Debug, Default, Deserialize)]
 struct PluginSection {
+    #[serde(default)]
+    limine_efi: Option<PathBuf>,
+    #[serde(default)]
+    no_fetch: bool,
     cmdline: Option<String>,
     #[serde(default)]
     dtb: Option<PathBuf>,
@@ -123,6 +132,18 @@ impl Arch {
 }
 
 fn main() -> ExitCode {
+    // This standalone query must not require image arguments or read stdin.
+    if std::env::args_os().len() == 2
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|v| v == "--capabilities")
+    {
+        println!(
+            "{}",
+            serde_json::json!({ "artifact_protocol": 1, "resolved_efi": true, "no_fetch": true })
+        );
+        return ExitCode::SUCCESS;
+    }
     let result = if std::env::args_os().len() == 1 {
         read_request().and_then(|request| build_limine_image(&request.into_cli()?))
     } else {
@@ -164,6 +185,8 @@ impl PluginRequest {
             boot_image_size_mb: None,
             limine_version: DEFAULT_LIMINE_VERSION.to_string(),
             cache_dir: None,
+            limine_efi: self.section.limine_efi,
+            no_fetch: self.section.no_fetch,
             packages,
         })
     }
@@ -231,12 +254,17 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
             )
         })?;
     }
-    require_command("curl")?;
-    require_command("git")?;
+    if cli.limine_efi.is_none() {
+        if cli.no_fetch {
+            return Err("--no-fetch requires a resolved --limine-efi file".into());
+        }
+        require_command("curl")?;
+        require_command("git")?;
+        require_command("tar")?;
+    }
     require_command("mformat")?;
     require_command("mmd")?;
     require_command("mcopy")?;
-    require_command("tar")?;
 
     let spec = cli.arch.spec();
     let output_parent = cli
@@ -251,8 +279,10 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
         .cache_dir
         .clone()
         .unwrap_or_else(|| output_parent.join(".cache"));
-    let limine_dir = ensure_limine_source(&cache_dir, &cli.limine_version)?;
-    let boot_efi = limine_dir.join(spec.efi_file);
+    let boot_efi = match &cli.limine_efi {
+        Some(path) => path.clone(),
+        None => ensure_limine_source(&cache_dir, &cli.limine_version)?.join(spec.efi_file),
+    };
     require_file(&boot_efi)?;
 
     let work_dir = output_parent.join(".limine-work");

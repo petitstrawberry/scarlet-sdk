@@ -120,8 +120,17 @@
         };
     in
     {
+      lib.mkImage = import ./nix/image.nix;
       packages = forAllSystems (system: (mkSystem system).packages);
       checks = forAllSystems (system: {
+        artifact-image = import ./nix/image.nix {
+          pkgs = import nixpkgs { inherit system; };
+          sdk = (mkSystem system).packages.cargo-scarlet;
+          project = ./nix/tests/project;
+          target = "aarch64-unknown-none-elf";
+          bindings."input:hello" = (import nixpkgs { inherit system; }).writeText "hello" "Scarlet artifact composition\n";
+          imageTools = [ ];
+        };
         scarlet-libc = (mkSystem system).packages.scarlet-native-runtime.tests.libc;
       });
       devShells = forAllSystems (system: {
