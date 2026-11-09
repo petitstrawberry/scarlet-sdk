@@ -1,5 +1,6 @@
 //! External kernel orchestration. Legacy build commands do not call this module.
 use super::*;
+mod symbols;
 use std::io::{BufRead, BufReader};
 
 #[derive(Debug, Subcommand)]
@@ -26,6 +27,9 @@ pub(crate) enum KernelCommands {
         /// Prepend caller-provided tools to child PATH (including SDK-wrapped invocations).
         #[arg(long)]
         toolchain_bin: Option<PathBuf>,
+        /// Populate the reserved runtime symbol table before publication.
+        #[arg(long, value_enum, default_value = "auto")]
+        symbols: symbols::Mode,
     },
 }
 
@@ -108,6 +112,7 @@ pub(crate) fn run(command: KernelCommands) -> Result<(), String> {
             cargo,
             locked,
             toolchain_bin,
+            symbols,
             ..
         } => {
             if bin.is_empty()
@@ -142,6 +147,7 @@ pub(crate) fn run(command: KernelCommands) -> Result<(), String> {
                     locked: *locked,
                     offline,
                     toolchain_bin: toolchain_bin.as_deref(),
+                    symbols: *symbols,
                 },
             )
         }
@@ -550,6 +556,7 @@ struct BuildOptions<'a> {
     locked: bool,
     offline: bool,
     toolchain_bin: Option<&'a Path>,
+    symbols: symbols::Mode,
 }
 
 fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(), String> {
@@ -560,6 +567,7 @@ fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(
         locked,
         offline,
         toolchain_bin,
+        symbols,
     } = options;
     let child_path = toolchain_bin
         .map(|bin| {
@@ -773,7 +781,9 @@ fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(
     let temporary = work.join("kernel.elf.tmp");
     check_not_symlink(&temporary)?;
     fs::copy(&artifact, &temporary).map_err(|e| e.to_string())?;
-    let info = serde_json::json!({ "version": 1, "kernel_elf": "kernel.elf", "target": target_triple_from_build_target(&prepared.target)?, "bin": bin,
+    let symbol_report = symbols::process(&temporary, symbols)
+        .map_err(|e| format!("kernel symbol postprocessing failed: {e}"))?;
+    let info = serde_json::json!({ "symbols": symbol_report, "version": 1, "kernel_elf": "kernel.elf", "target": target_triple_from_build_target(&prepared.target)?, "bin": bin,
         "profile": if release { "release" } else { "debug" }, "sha256": sha256_file(&temporary)? });
     fs::write(
         work.join("kernel.json.tmp"),

@@ -196,8 +196,11 @@ Kernel build isolation is available through `kernel resolve` / `kernel build`
 and `lib.mkKernel`; see [external kernel builds](external-kernel.md). Source BSPs,
 kernels and modules remain read-only while Cargo and generated files live in a
 separate work directory. The caller supplies the toolchain, lock and dependencies.
+The new build path populates the reserved runtime symbol table without changing
+ELF layout; [AArch64 QEMU boot validation](validation/kernel-symbols-qemu.md)
+confirms runtime registration and startup through the artifact composition route.
 
 Separate reference-project kernel/userspace derivations, distribution-wide bundle
-migration, optional external symbol processing, and deterministic ext2/FAT/GPT
+migration and deterministic ext2/FAT/GPT
 metadata remain later migration work. The legacy CLI and its
 Cargo/script behavior remain available while those consumers migrate.

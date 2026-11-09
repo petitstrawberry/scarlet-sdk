@@ -40,7 +40,7 @@ cargo scarlet kernel resolve \
 RUSTC=/tools/bin/rustc cargo scarlet kernel build \
   --project /src/board --work-dir /build/kernel \
   --inputs /build/kernel-inputs.json --frozen \
-  --cargo /tools/bin/cargo --toolchain-bin /tools/bin --release
+  --cargo /tools/bin/cargo --toolchain-bin /tools/bin --release --symbols required
 ```
 
 The target normally comes from the BSP's `.cargo/config.toml` (or legacy
@@ -104,13 +104,41 @@ artifact messages, verifies that it belongs to the selected BSP and target
 directory, and publishes:
 
 - `kernel.elf`: the selected kernel binary (`--bin scarlet` by default).
-- `kernel.json`: version, target, profile, binary name and SHA-256, with a relative
-  artifact path so temporary build paths are not published.
+- `kernel.json`: version, target, profile, binary name, postprocessing SHA-256 and
+  a `symbols` report (mode, status, format, entry count, payload and capacity bytes),
+  with a relative artifact path so temporary build paths are not published.
 
-A failed build does not replace the last published kernel. The SDK performs no
-automatic best-effort symbol-table injection on this new path; any required
-post-link symbol processing must currently be performed by the external kernel
-derivation using its pinned tools. The legacy symbol-injection step is unchanged.
+A failed build or symbol-processing step does not replace the last published
+kernel or metadata. The original Cargo artifact is left unchanged.
+
+## Runtime symbols
+
+The new path populates the BSP's reserved `.scarlet_ksyms` section before
+publishing the kernel. `--symbols` selects the policy:
+
+- `auto` (default): process kernels with the reservation; skip non-ELF artifacts
+  and ELF files without the section. Malformed ELF or an invalid reservation fails.
+- `required`: require a usable reservation and symbol table. Use this for Scarlet
+  kernel derivations so missing symbols cannot silently pass.
+- `off`: publish the original executable bytes without symbol processing.
+
+The SDK reads ELF symbols directly; no external `nm` or `objcopy` is required.
+It supports little-endian ELF32/ELF64 fixed-address executables (`ET_EXEC`) with
+ordinary section/symbol numbering. Defined global and weak function, object and
+untyped symbols in allocated sections, plus absolute symbols, are sorted by name
+and deduplicated. Conflicting addresses for one name fail. Process before stripping
+`.symtab`; PIE and extended ELF numbering are not supported.
+
+The reservation must be allocated, file-backed, eight-byte aligned and fully
+mapped by a readable `PT_LOAD`. `__SCARLET_KSYMS_START` and
+`__SCARLET_KSYMS_END` must exactly bound it. The SDK writes the format consumed by
+Scarlet's module loader: little-endian u64 count, then u64 address, u64 UTF-8 name
+length and name bytes per entry. Unused reservation bytes are zeroed. ELF headers,
+load addresses, section layout and file size remain unchanged. If the table does
+not fit, enlarge the BSP reservation and relink; the SDK never grows sections.
+
+This policy applies only to `kernel build` and `lib.mkKernel`. The legacy
+symbol-injection step and compatibility commands retain their existing behavior.
 
 ## Nix
 
@@ -121,6 +149,7 @@ kernel = scarlet-sdk.lib.mkKernel {
   inherit pkgs;
   sdk = scarlet-sdk.packages.${pkgs.stdenv.hostPlatform.system}.cargo-scarlet;
   toolchain = scarletToolchain;
+  symbols = "required"; # Defaults to "auto"; also accepts "off".
   project = ./kernel-project;
   target = ./targets/aarch64-unknown-none-elf.json;
   # Built-in Rust target triples can instead be provided as strings.
@@ -154,3 +183,7 @@ the kernel derivation has no dependency on the userspace derivation.
 The `external-kernel` flake check builds a small native-host BSP, no_std kernel
 and static module from read-only store inputs using real Cargo. It validates
 the build interface and module linkage, not a bootable Scarlet kernel or board.
+
+An AArch64 Scarlet kernel built with required symbol processing was also booted
+in QEMU through the artifact composition route; see the
+[boot validation record](validation/kernel-symbols-qemu.md).

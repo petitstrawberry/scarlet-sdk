@@ -427,3 +427,58 @@ fn custom_target_architecture_comes_from_json_not_its_filename() {
             .contains("kernel-aarch64")
     );
 }
+
+#[test]
+fn required_symbol_failure_preserves_publication_and_the_cargo_artifact() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root.join("work")).unwrap();
+    fs::write(f.root.join("work/kernel.elf"), "previous kernel").unwrap();
+    fs::write(f.root.join("work/kernel.json"), "previous metadata").unwrap();
+    let output = f
+        .command("build")
+        .arg("--cargo")
+        .arg(fake_cargo(&f))
+        .args(["--symbols", "required"])
+        .env("TEST_RECORD", f.root.join("record"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("symbol postprocessing failed"));
+    assert_eq!(
+        fs::read(f.root.join("work/kernel.elf")).unwrap(),
+        b"previous kernel"
+    );
+    assert_eq!(
+        fs::read(f.root.join("work/kernel.json")).unwrap(),
+        b"previous metadata"
+    );
+    assert_eq!(
+        fs::read(
+            f.root
+                .join("work/kernel-build/target/custom-layout/scarlet")
+        )
+        .unwrap(),
+        b"provider artifact"
+    );
+}
+
+#[test]
+fn symbol_processing_can_be_explicitly_disabled() {
+    let f = Fixture::new();
+    success(
+        f.command("build")
+            .arg("--cargo")
+            .arg(fake_cargo(&f))
+            .args(["--symbols", "off"])
+            .env("TEST_RECORD", f.root.join("record"))
+            .output()
+            .unwrap(),
+    );
+    let info: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.root.join("work/kernel.json")).unwrap()).unwrap();
+    assert_eq!(info["symbols"]["status"], "disabled");
+    assert_eq!(
+        fs::read(f.root.join("work/kernel.elf")).unwrap(),
+        b"provider artifact"
+    );
+}

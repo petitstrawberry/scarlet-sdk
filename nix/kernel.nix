@@ -12,6 +12,7 @@
   cargoLock ? null,
   release ? true,
   bin ? "scarlet",
+  symbols ? "auto",
 }:
 let
   inherit (pkgs) lib;
@@ -30,7 +31,7 @@ let
     ++ lib.concatLists (lib.mapAttrsToList (identity: path: [ "--bind" "${identity}=${path}" ]) bindings)
   );
   buildArgs = lib.escapeShellArgs (
-    [ "--cargo" "${toolchain}/bin/cargo" "--toolchain-bin" "${toolchain}/bin" "--bin" bin ]
+    [ "--cargo" "${toolchain}/bin/cargo" "--toolchain-bin" "${toolchain}/bin" "--bin" bin "--symbols" symbols ]
     ++ lib.optional release "--release"
     ++ lib.optional (cargoLock != null) "--locked"
   );
