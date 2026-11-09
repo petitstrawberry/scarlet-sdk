@@ -2,10 +2,9 @@
 
 Build tools for [Scarlet](https://github.com/petitstrawberry/Scarlet).
 
-The [SDK architecture redesign proposal](docs/sdk-redesign.md) describes the
-planned separation of source resolution, kernel builds, and image composition,
-including a deprecated host-Cargo compatibility path. It is a draft, not the
-current CLI contract.
+Cargo and script build layers are deprecated and retain their existing build,
+cache, and environment behavior during migration. Prefer externally built
+artifacts. See the [redesign proposal](docs/sdk-redesign.md).
 
 ## Installing
 
@@ -174,23 +173,17 @@ to = "/bin/scarlet-ld"
 
 ### Project-local caches
 
-`cargo-scarlet` keeps acquired image inputs inside the project:
+`cargo-scarlet` keeps build inputs and child Cargo state inside the project:
 
 - `.scarlet/cache/git` contains Git bundle and package-source checkouts managed
   directly by `cargo-scarlet`.
 - `.scarlet/cache/files` contains downloaded copy and archive layer inputs.
+- `.scarlet/cache/target` contains Cargo build outputs, isolated by package
+  source root.
+- `.scarlet/cache/cargo-home` is the `CARGO_HOME` used by child Cargo commands
+  for registry and transitive Git dependencies.
 
-Cargo layer builds are deprecated. Build packages externally and install their
-artifacts with `copy` layers. The compatibility adapter uses host Cargo from
-`PATH`, preserving the caller's `CARGO_HOME`, `CARGO_TARGET_DIR`, Rust toolchain
-settings, and Cargo configuration. Explicit `[userspace].cargo-config` still
-applies. Cargo's JSON artifact messages select installed outputs; no SDK target
-directory is forced. Kernel and loadable-module Cargo calls also inherit the
-caller's Cargo home.
-
-Existing `.scarlet/cache/target` and `.scarlet/cache/cargo-home` directories are
-legacy state. They are retained until explicitly cleaned; new Cargo invocations
-do not populate them unless the caller explicitly selects those locations.
+Child Cargo commands do not use the invoking user's `~/.cargo` cache.
 
 Inspect and maintain these artifacts from the project directory, or select one
 with `--project <path>`:
@@ -204,9 +197,9 @@ cargo scarlet clean
 ```
 
 `cache list` shows `.scarlet` entries by descending disk usage, with their
-purpose, pruning eligibility, and last use. Legacy package targets may contain
-source and usage records. Other artifacts use their newest recursive
-modification time as an estimate. Reading the list
+purpose, pruning eligibility, and last use. Package target caches record their
+source directory and use time when Cargo runs. Older caches and other artifacts
+use their newest recursive modification time as an estimate. Reading the list
 does not refresh use times. On Unix, sizes count allocated blocks, not sparse
 files' apparent lengths; hard links and filesystem sharing can affect the
 space actually freed.

@@ -63,9 +63,9 @@ struct Usage {
     last_used: u64,
 }
 
-/// Construct old SDK-owned cache records for migration/maintenance tests.
-#[cfg(test)]
-fn record_use(target: &Path, source: &Path) {
+/// Called before and after Cargo, including failed builds. Failure to record
+/// accounting information should not make an otherwise valid build fail.
+pub(crate) fn record_use(target: &Path, source: &Path) {
     let result = (|| -> Result<(), String> {
         fs::create_dir_all(target).map_err(|e| e.to_string())?;
         let usage = Usage {

@@ -1,6 +1,5 @@
 mod app;
 mod cache;
-mod compat_cargo;
 mod composition;
 mod image;
 mod kernel;
@@ -485,8 +484,18 @@ fn build_target_arg(bsp_root: &Path, build_target: &str) -> String {
     }
 }
 
-fn project_cargo_command(_project: &Path) -> Command {
-    Command::new("cargo")
+fn project_cargo_target_dir(project: &Path) -> PathBuf {
+    project.join(".scarlet/cache/target")
+}
+
+fn project_cargo_home(project: &Path) -> PathBuf {
+    project.join(".scarlet/cache/cargo-home")
+}
+
+fn project_cargo_command(project: &Path) -> Command {
+    let mut command = Command::new("cargo");
+    command.env("CARGO_HOME", project_cargo_home(project));
+    command
 }
 
 fn userspace_cargo_config(project: &Path) -> Result<Option<PathBuf>, String> {
@@ -508,6 +517,15 @@ fn userspace_cargo_config(project: &Path) -> Result<Option<PathBuf>, String> {
     fs::canonicalize(&config)
         .map(Some)
         .map_err(|e| format!("failed to resolve {}: {e}", config.display()))
+}
+
+fn package_cargo_target_dir(project: &Path, package_root: &Path) -> PathBuf {
+    let package_root =
+        fs::canonicalize(package_root).unwrap_or_else(|_| package_root.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(package_root.to_string_lossy().as_bytes());
+    let identity = hex::encode(hasher.finalize());
+    project_cargo_target_dir(project).join(&identity[..16])
 }
 
 fn select_manifest_images(
@@ -1127,7 +1145,89 @@ fn install_package(
 
     match pkg.kind.as_deref() {
         Some("cargo") => {
-            let binary = compat_cargo::build(pkg, project, target_triple, profile)?;
+            eprintln!(
+                "cargo-scarlet: warning: kind = \"cargo\" is deprecated (destination {}); build externally and use a copy layer",
+                pkg.to
+            );
+            let source = package_build_root(pkg)?;
+            let package_name = pkg.package_name.as_deref().unwrap_or("user-bin");
+            let artifact_name = cargo_artifact_name(pkg)?;
+
+            let userspace_triple = userspace_target_triple(target_triple);
+            let profile_dir = if profile == "release" {
+                "release"
+            } else {
+                "debug"
+            };
+            // Different package sources can contain crates with identical names,
+            // versions, and features but incompatible metadata. Sharing one Cargo
+            // target directory across those workspaces lets a later build observe
+            // stale artifacts from an earlier source checkout. Keep reuse within
+            // one package root while isolating independent Cargo workspaces.
+            let target_dir = package_cargo_target_dir(project, &source);
+
+            let binary = {
+                eprintln!(
+                    "cargo-scarlet: building {} ({}) for {}...",
+                    package_name, artifact_name, userspace_triple
+                );
+                let mut cmd = if project.join("scarlet.toml").is_file() {
+                    project_cargo_command(project)
+                } else {
+                    Command::new("cargo")
+                };
+                if let Some(config) = userspace_cargo_config(project)? {
+                    cmd.arg("--config").arg(config);
+                }
+                cmd.arg("build");
+                if profile == "release" {
+                    cmd.arg("--release");
+                }
+                cmd.arg("--manifest-path")
+                    .arg(source.join("Cargo.toml"))
+                    .arg("--target")
+                    .arg(&userspace_triple);
+                cmd.env("CARGO_TARGET_DIR", &target_dir);
+
+                if let Some(package) = pkg.package_name.as_deref() {
+                    cmd.arg("--package").arg(package);
+                }
+                if let Some(bin) = pkg.bin.as_deref() {
+                    cmd.arg("--bin").arg(bin);
+                } else if pkg.lib.is_some() {
+                    cmd.arg("--lib");
+                }
+                if pkg.default_features == Some(false) {
+                    cmd.arg("--no-default-features");
+                }
+                if !pkg.features.is_empty() {
+                    cmd.arg("--features").arg(pkg.features.join(","));
+                }
+
+                cache::record_use(&target_dir, &source);
+                let status = cmd.current_dir(&source).status();
+                cache::record_use(&target_dir, &source);
+                let status = status.map_err(|e| format!("failed to run cargo build: {e}"))?;
+
+                if !status.success() {
+                    return Err(format!(
+                        "cargo build failed for {} ({})",
+                        package_name, artifact_name
+                    ));
+                }
+
+                let built = target_dir
+                    .join(&userspace_triple)
+                    .join(profile_dir)
+                    .join(&artifact_name);
+                if !built.exists() {
+                    return Err(format!(
+                        "cargo build succeeded but artifact not found: {}",
+                        built.display()
+                    ));
+                }
+                built
+            };
             fs::copy(&binary, &dest)
                 .map_err(|e| format!("failed to copy {}: {e}", binary.display()))?;
 
@@ -1160,6 +1260,10 @@ fn install_package(
             }))
         }
         Some("script") => {
+            eprintln!(
+                "cargo-scarlet: warning: kind = \"script\" is deprecated (destination {}); build externally and use a copy layer",
+                pkg.to
+            );
             let source = pkg
                 .local_source
                 .as_ref()
@@ -2819,10 +2923,27 @@ network = false
     }
 
     #[test]
-    fn cargo_commands_inherit_the_callers_environment() {
-        let command = project_cargo_command(Path::new("/tmp/scarlet-project"));
-        assert_eq!(command.get_program(), "cargo");
-        assert_eq!(command.get_envs().count(), 0);
+    fn cargo_commands_use_project_local_cargo_home() {
+        let project = Path::new("/tmp/scarlet-project");
+        let command = project_cargo_command(project);
+        let cargo_home = command
+            .get_envs()
+            .find_map(|(key, value)| (key == "CARGO_HOME").then_some(value).flatten());
+        let expected = project_cargo_home(project);
+
+        assert_eq!(cargo_home, Some(expected.as_os_str()));
+    }
+
+    #[test]
+    fn cargo_targets_are_stable_per_package_root_and_isolated_between_roots() {
+        let project = Path::new("/tmp/scarlet-project");
+        let first = package_cargo_target_dir(project, Path::new("/tmp/source-a"));
+        let first_again = package_cargo_target_dir(project, Path::new("/tmp/source-a"));
+        let second = package_cargo_target_dir(project, Path::new("/tmp/source-b"));
+
+        assert_eq!(first, first_again);
+        assert_ne!(first, second);
+        assert!(first.starts_with(project_cargo_target_dir(project)));
     }
 
     #[test]

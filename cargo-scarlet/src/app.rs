@@ -458,6 +458,9 @@ fn build_inner(
             .map_err(|e| e.to_string())?;
         match &recipe.build {
             Build::Script { source } => {
+                eprintln!(
+                    "cargo-scarlet: warning: app script builds are deprecated; build externally and use kind = \"prebuilt\""
+                );
                 let script = source_path(root, source)?;
                 let status = Command::new(script)
                     .arg(target)

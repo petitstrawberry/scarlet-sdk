@@ -103,37 +103,19 @@ matching input identities and does not modify the lock. These controls are not
 a host network sandbox: Cargo, plugins, hooks, and runners need their own
 constraints. Nix validation must exercise the actual sandboxed build path.
 
-## Deprecated host-Cargo compatibility
+## Deprecated build compatibility
 
-Retain `kind = "cargo"` in legacy manifests and bundles during migration.
-The compatibility adapter builds these layers before passing local artifacts
-to composition; the composition core never calls this adapter.
+Retain both `kind = "cargo"` and `kind = "script"` during migration, with
+warnings directing users to externally built artifacts. Compatibility means
+preserving the current behavior: Cargo invocation and selectors, SDK-owned
+`CARGO_HOME`, package-root `CARGO_TARGET_DIR` isolation, userspace configuration,
+artifact path lookup, script arguments, output reuse, and cache maintenance.
+Deprecation itself changes none of these semantics. App script recipes are also
+deprecated while retaining their behavior.
 
-- Warn when a Cargo build layer is executed, identify the declaring layer, and
-  explain how to replace it with a prebuilt artifact.
-- Use the host-provided Cargo and preserve the caller's toolchain environment,
-  `CARGO_HOME`, `CARGO_TARGET_DIR`, and normal Cargo configuration precedence.
-  “Host Cargo” identifies the build tool, not the output target: retain Scarlet
-  cross-compilation targets and existing package/bin/lib/feature selectors.
-- Stop assigning SDK-owned Cargo homes and package-root target caches once the
-  adapter is migrated. With no caller override, let Cargo choose its normal
-  workspace target directory. Discover outputs from Cargo's artifact messages
-  rather than assuming a directory or filename.
-- Continue honoring explicit userspace Cargo configuration during migration.
-  Changing cache ownership must not silently select a different target runtime.
-- Keep the new `image build` path strict. Legacy build layers receive an
-  actionable error there, even if the deprecated adapter remains installed.
-- Cargo may acquire dependencies; SDK `--no-fetch` alone does not make this
-  compatibility path offline or reproducible.
-
-Deprecation does not imply immediate removal. Decide the removal release after
-reference projects and external BSP repositories have a working migration.
-Keeping this thin adapter longer is acceptable; it does not restore SDK-managed
-generic dependency resolution or build caches.
-
-`kind = "script"` remains only as needed to preserve legacy behavior during the
-transition and is scheduled for removal after migration. The host-Cargo exception
-does not establish a new arbitrary build-command interface.
+New artifact-only entry points must not invoke these compatibility paths.
+Removal is a separate decision after project migration; it does not justify
+rewriting the legacy implementation now. Kernel Cargo behavior also stays as-is.
 
 ## Reproducibility and caches
 
@@ -174,15 +156,14 @@ collection logic. Validate read-only inputs and network-free execution.
    existing image formats with regression checks.
 2. **Introduce artifact-based entry points.** Add resolved input bindings and
    explicit kernel artifacts, then strict composition and frozen/no-fetch modes.
-   Migrate Cargo execution to the deprecated host-Cargo adapter and verify caller
-   environment inheritance and artifact discovery with a fake Cargo executable.
+   Retain existing Cargo/script behavior through deprecated compatibility paths.
    Verify strict composition rejects build layers before side effects.
 3. **Integrate Nix.** Provide separate kernel, userspace, and image derivations;
    migrate reference bundles and projects. Verify read-only source inputs,
    network-free builds, and unchanged kernel derivations for userspace-only edits.
 4. **Retire legacy machinery.** After compatibility checks and project migration,
-   remove script builds and obsolete SDK-owned Cargo cache management. Decide
-   whether the deprecated host-Cargo adapter still needs to ship separately.
+   decide when to retire deprecated builds and their SDK-owned cache management.
+   Preserve those caches and execution rules while compatibility remains supported.
 
 Acceptance requires ordinary CLI image creation from local/URL/Git/bundle inputs,
 the same composition API usable offline from Nix, preserved kernel/module
@@ -190,43 +171,18 @@ configuration, an artifact-only path with no generic userspace builds, and
 byte-identical images from identical resolved inputs and a fixed generation
 environment. Verify determinism using fresh output directories, not cache hits.
 
-## First implementation slice
-
-The current `cargo-scarlet/src/main.rs` combines bundle expansion, source
-acquisition, kernel generation, package installation, and image generation.
-`project_cargo_command` overrides `CARGO_HOME`; `install_package` overrides
-`CARGO_TARGET_DIR` and reconstructs output paths. Merely removing those overrides
-would break artifact discovery and may lose the existing package-root isolation.
-
-Start by separating shared manifest/resolved-input types and the orchestration
-boundaries while keeping legacy behavior. Follow with the host-Cargo adapter's
-artifact discovery and environment tests before changing cache ownership.
-Do not mark the new command or reproducibility guarantees implemented until
-their corresponding checks pass.
-
 ## Implementation status on this branch
 
-The first implementation slice separates shared types (`model`), resolution
-(`source`), kernel generation/build (`kernel`), image orchestration (`image`),
-filesystem generation (`composition`), and deprecated host Cargo (`compat_cargo`).
-Kernel-only operations no longer expand image bundles. Recursive bundle expansion
-now rejects cycles and excessive nesting while allowing repeated noncyclic includes.
+Shared types (`model`), resolution (`source`), kernel generation/build (`kernel`),
+image orchestration (`image`), and filesystem generation (`composition`) are
+separated. Kernel-only operations no longer expand image bundles. Bundle
+expansion rejects cycles and excessive nesting while allowing repeated includes.
 
-Cargo layers issue deprecation warnings, inherit the caller's Cargo/Rust
-configuration, and discover binary/shared-library outputs through JSON artifact
-messages. SDK-owned Cargo home overrides and userspace target overrides have been
-removed. Old cache maintenance remains available for migration.
+Cargo and script builds issue deprecation warnings and preserve their original
+execution, environment, artifact lookup, output reuse, and cache behavior.
+The attempted host-environment/artifact-discovery rewrite has been reverted.
 
-The current image entry point still coordinates acquisition, legacy build layers,
-plugins, and hooks. Strict `image build`, resolved-input bindings, frozen/no-fetch
-modes, read-only source builds, separate Nix kernel/image derivations, and
-bitwise image reproducibility remain subsequent implementation work. The
-composition module is an extraction boundary, not yet a network-free API.
-
-Validation for this slice: `cargo test --workspace --locked` passes 113 tests
-(98 CLI unit tests, 8 integration tests, 7 plugin tests).
-`cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo fmt --all -- --check` pass. Host-Cargo integration tests use a fake
-executable to verify environment inheritance, reported binary/cdylib discovery,
-and rejection of failed builds or missing artifact reports. No board boot or
-Nix kernel/image derivation validation is claimed by this slice.
+Strict `image build`, resolved-input bindings, frozen/no-fetch modes, read-only
+source builds, separate Nix kernel/image derivations, and bitwise image
+reproducibility remain subsequent work. The composition module is not yet a
+network-free API. No board boot or Nix derivation validation is claimed here.
