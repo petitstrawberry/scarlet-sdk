@@ -4,6 +4,7 @@ mod composition;
 mod image;
 mod inputs;
 mod kernel;
+mod kernel_external;
 mod model;
 mod source;
 
@@ -35,6 +36,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Build kernels from read-only inputs in a separate writable directory.
+    Kernel {
+        #[command(subcommand)]
+        command: kernel_external::KernelCommands,
+    },
     /// Resolve artifact inputs without building packages or images.
     Resolve {
         #[command(flatten)]
@@ -886,6 +892,7 @@ fn run() -> Result<(), String> {
         })
         .transpose()?;
     match cli.command {
+        Commands::Kernel { command } => kernel_external::run(command),
         Commands::Resolve { args, output } => artifact_operation(args, Some(output)),
         Commands::Compose { args } => artifact_operation(args, None),
         Commands::App { command } => app::run(command),

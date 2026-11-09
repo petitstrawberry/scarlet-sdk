@@ -121,8 +121,18 @@
     in
     {
       lib.mkImage = import ./nix/image.nix;
+      lib.mkKernel = import ./nix/kernel.nix;
       packages = forAllSystems (system: (mkSystem system).packages);
       checks = forAllSystems (system: {
+        external-kernel =
+          let pkgs = import nixpkgs { inherit system; };
+          in import ./nix/kernel.nix {
+            inherit pkgs;
+            sdk = (mkSystem system).packages.cargo-scarlet;
+            toolchain = scarlet-rust-toolchain.packages.${system}.scarlet-rust-toolchain;
+            project = ./nix/tests/kernel-project;
+            target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+          };
         artifact-image = import ./nix/image.nix {
           pkgs = import nixpkgs { inherit system; };
           sdk = (mkSystem system).packages.cargo-scarlet;

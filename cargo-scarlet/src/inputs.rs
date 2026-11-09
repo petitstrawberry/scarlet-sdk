@@ -137,27 +137,18 @@ impl Resolver {
         self.bind(identity, path, None)
     }
 
-    fn bundle(
+    pub fn source_tree(
         &mut self,
-        layer: &ManifestLayer,
+        source: &PackageSource,
         base: &Path,
         ctx: &TemplateContext,
     ) -> Result<PathBuf, String> {
-        let ManifestLayer::Bundle {
-            path,
-            source,
-            subdir,
-            bundle,
-        } = layer
-        else {
-            unreachable!()
-        };
-        if let Some(PackageSource::Git {
+        if let PackageSource::Git {
             git,
             rev,
             branch,
             tag,
-        }) = source
+        } = source
         {
             if [rev.is_some(), branch.is_some(), tag.is_some()]
                 .into_iter()
@@ -195,11 +186,44 @@ impl Resolver {
                 if self.no_fetch {
                     return Err(format!("--no-fetch: unresolved Git input {identity}"));
                 }
-                let (path, revision) =
-                    resolve_git_source(source.as_ref().unwrap(), &self.cache.join("git"), None)?;
+                let (path, revision) = resolve_git_source(source, &self.cache.join("git"), None)?;
                 (Some(path), Some(revision))
             };
-            let checkout = self.bind(identity, fallback, revision)?;
+            self.bind(identity, fallback, revision)
+        } else {
+            let path = match source {
+                PackageSource::Path(path) | PackageSource::PathTable { path } => path,
+                PackageSource::Git { .. } => unreachable!(),
+            };
+            self.file(&ctx.expand(path), base)
+        }
+    }
+
+    pub fn has_binding(&self, identity: &str) -> bool {
+        self.supplied.inputs.contains_key(identity)
+    }
+
+    pub fn finish(self) -> InputSet {
+        self.resolved
+    }
+
+    fn bundle(
+        &mut self,
+        layer: &ManifestLayer,
+        base: &Path,
+        ctx: &TemplateContext,
+    ) -> Result<PathBuf, String> {
+        let ManifestLayer::Bundle {
+            path,
+            source,
+            subdir,
+            bundle,
+        } = layer
+        else {
+            unreachable!()
+        };
+        if let Some(source @ PackageSource::Git { .. }) = source {
+            let checkout = self.source_tree(source, base, ctx)?;
             let subdir = ctx.expand(subdir.as_deref().unwrap_or(""));
             let bundle = ctx.expand(bundle.as_deref().unwrap_or("bundle.toml"));
             let path = normalize_path_lexically(&checkout.join(subdir).join(bundle));

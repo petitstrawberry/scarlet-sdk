@@ -82,20 +82,22 @@ Local, URL, and Git inputs remain available to ordinary CLI users. An online
 resolution step can prepare these inputs before composition without Nix.
 External build systems can supply local artifacts through resolved bindings.
 
-## Proposed CLI
+## CLI boundaries
 
-These spellings are proposals and are not available yet.
+The artifact-based operations are now available alongside the compatibility CLI.
 
 | Operation | Responsibility |
 | --- | --- |
-| `resolve` | Resolve and verify sources, including nested bundles |
-| `kernel build` | Configure BSP/modules and build kernel artifacts |
-| `image build` | Compose images from resolved, prebuilt inputs |
-| `run` | Launch existing images through the selected runner |
+| `resolve` | Resolve and verify image inputs, including nested bundles |
+| `kernel resolve` | Pin BSP/kernel/module source inputs without invoking Cargo |
+| `kernel build` | Configure BSP/modules and build in a separate work directory |
+| `compose` | Compose images from resolved, prebuilt inputs |
 
-`image build` does not implicitly build a kernel or userspace packages. Require
-an explicit kernel artifact when the selected image needs one. Define how legacy
-command forms coexist with the new subcommands before changing the parser.
+`compose` implements the proposed artifact-only `image build` boundary without
+changing the legacy `image` command. It does not implicitly build a kernel or
+userspace packages, and requires explicit kernel artifacts when needed.
+The existing `run` command retains compatibility orchestration; a separate
+artifact-only runner operation remains future work.
 
 `--no-fetch` forbids SDK-managed acquisition and fails if required inputs are
 not already materialized. A separate frozen-input mode requires complete,
@@ -190,7 +192,12 @@ a work directory outside read-only project sources. Frozen/no-fetch modes,
 local archive composition, prebuilt app inputs, and supplied Limine EFI loaders
 are supported. `lib.mkImage` integrates this flow with an external Nix package.
 
-Kernel build isolation for read-only source trees, separate reference-project
-kernel/userspace derivations, distribution-wide bundle migration, and deterministic
-ext2/FAT/GPT metadata remain later migration work. The legacy CLI and its
+Kernel build isolation is available through `kernel resolve` / `kernel build`
+and `lib.mkKernel`; see [external kernel builds](external-kernel.md). Source BSPs,
+kernels and modules remain read-only while Cargo and generated files live in a
+separate work directory. The caller supplies the toolchain, lock and dependencies.
+
+Separate reference-project kernel/userspace derivations, distribution-wide bundle
+migration, optional external symbol processing, and deterministic ext2/FAT/GPT
+metadata remain later migration work. The legacy CLI and its
 Cargo/script behavior remain available while those consumers migrate.

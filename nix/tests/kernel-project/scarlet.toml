@@ -1,0 +1,17 @@
+schema_version = 2
+[project]
+name = "kernel-input-check"
+[bsp]
+path = "bsp"
+package = "scarlet"
+[bsp.kernel]
+source = { path = "kernel" }
+features = { enabled = true, forbidden = false }
+[modules]
+example = { enabled = true, path = "module" }
+unused = { enabled = false, path = "missing-module" }
+[images.unused]
+format = "newc"
+[[images.unused.layers]]
+kind = "bundle"
+path = "missing-userspace-bundle.toml"

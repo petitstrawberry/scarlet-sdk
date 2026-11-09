@@ -10,6 +10,9 @@ For external build systems, use [artifact resolution and composition](docs/artif
 `resolve` records local input bindings and `compose` generates images in a separate
 work directory. The flake exports `lib.mkImage` for Nix callers.
 
+For kernel derivations, [external kernel builds](docs/external-kernel.md) provide
+`kernel resolve` / `kernel build` and `lib.mkKernel` with read-only source inputs.
+
 ## Installing
 
 ```bash
