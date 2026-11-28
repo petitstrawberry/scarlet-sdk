@@ -5,12 +5,15 @@ mod image;
 mod inputs;
 mod kernel;
 mod kernel_external;
+mod metadata;
 mod model;
 mod source;
+mod users;
 
 use composition::*;
 use image::*;
 use kernel::*;
+use metadata::*;
 use model::*;
 use source::*;
 
@@ -516,18 +519,24 @@ fn disabled_feature_names(features: &BTreeMap<String, bool>) -> Vec<String> {
 }
 
 fn target_triple_from_build_target(build_target: &str) -> Result<String, String> {
-    Path::new(build_target)
-        .file_stem()
-        .ok_or_else(|| format!("target path has no file stem: {build_target}"))
+    let path = Path::new(build_target);
+    let name = if path.extension().is_some_and(|ext| ext == "json") {
+        path.file_stem()
+    } else {
+        path.file_name()
+    };
+    name.ok_or_else(|| format!("target has no name: {build_target}"))
         .map(|stem| stem.to_string_lossy().to_string())
 }
 
 fn build_target_arg(bsp_root: &Path, build_target: &str) -> String {
     let path = Path::new(build_target);
-    if path.is_absolute() {
-        build_target.to_string()
-    } else {
+    let relative_path = !path.is_absolute()
+        && (path.extension().is_some_and(|ext| ext == "json") || path.components().count() > 1);
+    if relative_path {
         bsp_root.join(path).display().to_string()
+    } else {
+        build_target.to_string()
     }
 }
 
@@ -743,7 +752,7 @@ fn sha256_dir_recursive(dir: &Path, hasher: &mut Sha256) -> Result<(), String> {
 }
 
 fn cmd_update(project: &Path) -> Result<(), String> {
-    let mut expanded = expand_manifest(project)?;
+    let mut expanded = generate_from_manifest(project)?;
     let bsp = manifest_bsp_config(&expanded.manifest, project)?;
     refresh_bsp_lock(project, &bsp.root)?;
     let git_cache_dir = project.join(".scarlet/cache/git");
@@ -1281,7 +1290,29 @@ fn install_package(
     profile: &str,
     prev_lock: Option<&PackageLock>,
 ) -> Result<Option<PackageLock>, String> {
+    install_package_with_metadata(
+        staging_dir,
+        pkg,
+        project,
+        target_triple,
+        profile,
+        prev_lock,
+        &mut CompositionMetadata::default(),
+    )
+}
+
+fn install_package_with_metadata(
+    staging_dir: &Path,
+    pkg: &ResolvedPackage,
+    project: &Path,
+    target_triple: &str,
+    profile: &str,
+    prev_lock: Option<&PackageLock>,
+    metadata: &mut CompositionMetadata,
+) -> Result<Option<PackageLock>, String> {
     let dest = staging_dir.join(pkg.to.trim_start_matches('/'));
+    let destination_relative = Path::new(pkg.to.trim_start_matches('/'));
+    metadata.ensure_parent_directories(destination_relative);
 
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
@@ -1373,8 +1404,11 @@ fn install_package(
                 }
                 built
             };
+            metadata.invalidate(destination_relative);
+            remove_existing_path(&dest)?;
             fs::copy(&binary, &dest)
                 .map_err(|e| format!("failed to copy {}: {e}", binary.display()))?;
+            metadata.capture_node(&binary, destination_relative)?;
 
             let hash = sha256_file(&binary)?;
             let (source, git_url, resolved_rev) = match &pkg.source {
@@ -1488,11 +1522,14 @@ fn install_package(
             if !copy_dest.as_os_str().is_empty() {
                 if script_output.is_dir() {
                     copy_dir_recursive(&script_output, &copy_dest)?;
+                    metadata.capture_tree(&script_output, destination_relative)?;
                 } else if script_output.exists() {
                     if let Some(parent) = copy_dest.parent() {
                         fs::create_dir_all(parent)
                             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
                     }
+                    metadata.invalidate(destination_relative);
+                    remove_existing_path(&copy_dest)?;
                     fs::copy(&script_output, &copy_dest).map_err(|e| {
                         format!(
                             "failed to copy {} -> {}: {e}",
@@ -1500,7 +1537,11 @@ fn install_package(
                             copy_dest.display()
                         )
                     })?;
+                    metadata.capture_node(&script_output, destination_relative)?;
                 }
+            }
+            if copy_dest.as_os_str().is_empty() && dest.exists() {
+                metadata.capture_node(&dest, destination_relative)?;
             }
 
             let hash = if script_output.is_dir() {
@@ -1536,9 +1577,13 @@ fn install_package(
             })?;
             if from.is_dir() {
                 copy_dir_contents(from, &dest, &[])?;
+                metadata.capture_tree(from, destination_relative)?;
             } else if from.exists() {
+                metadata.invalidate(destination_relative);
+                remove_existing_path(&dest)?;
                 fs::copy(from, &dest)
                     .map_err(|e| format!("failed to copy {}: {e}", from.display()))?;
+                metadata.capture_node(from, destination_relative)?;
             } else {
                 eprintln!(
                     "cargo-scarlet: warning: source not found: {}",
@@ -1850,6 +1895,7 @@ fn copy_dir_contents(
                 fs::create_dir_all(parent)
                     .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
             }
+            remove_existing_path(&destination_path)?;
             fs::copy(&source_path, &destination_path).map_err(|error| {
                 format!(
                     "failed to copy {} to {}: {error}",
@@ -2653,6 +2699,46 @@ mod tests {
             Some(fs::canonicalize(config).unwrap())
         );
         fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn built_in_bsp_targets_and_json_target_paths() {
+        let bsp = Path::new("/project/bsp");
+        for (target, cargo_arg, target_dir) in [
+            (
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+            ),
+            (
+                "thumbv8m.main-none-eabi",
+                "thumbv8m.main-none-eabi",
+                "thumbv8m.main-none-eabi",
+            ),
+            ("target.json", "/project/bsp/target.json", "target"),
+            (
+                "targets/aarch64.json",
+                "/project/bsp/targets/aarch64.json",
+                "aarch64",
+            ),
+            ("/targets/riscv64.json", "/targets/riscv64.json", "riscv64"),
+        ] {
+            assert_eq!(build_target_arg(bsp, target), cargo_arg);
+            assert_eq!(target_triple_from_build_target(target).unwrap(), target_dir);
+        }
+    }
+
+    #[test]
+    fn only_elf_bsp_artifacts_qualify_for_symbol_injection() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (magic, expected) in [
+            (&b"\x7fELF"[..], true),
+            (&b"\xcf\xfa\xed\xfe"[..], false),
+            (&b""[..], false),
+        ] {
+            fs::write(file.path(), magic).unwrap();
+            assert_eq!(is_elf_binary(file.path()).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -3719,7 +3805,16 @@ to = "/system/scarlet/bin/video_player"
         };
         let mut layer_locks = Vec::new();
 
-        apply_copy_layer(&file, &staging, &cache, None, &tpl_ctx, &mut layer_locks).unwrap();
+        apply_copy_layer(
+            &file,
+            &staging,
+            &cache,
+            None,
+            &tpl_ctx,
+            &mut layer_locks,
+            &mut CompositionMetadata::default(),
+        )
+        .unwrap();
 
         assert!(staging.join("data/config/system/linux-aarch64").is_dir());
         let _ = fs::remove_dir_all(&temp);
@@ -3814,29 +3909,33 @@ to = "/system/scarlet/bin/video_player"
     }
 
     #[test]
-    fn image_minimum_size_invalidates_cache_without_changing_legacy_hashes() {
+    fn image_size_and_metadata_invalidate_cache() {
         let mut legacy = Sha256::new();
-        legacy.update(b"format=ext2\nstaging=unchanged\n");
+        legacy.update(b"format=ext2\nstaging=unchanged\nmetadata=metadata-a\n");
         assert_eq!(
-            image_content_hash("ext2", "unchanged", None, None),
+            image_content_hash("ext2", "unchanged", "metadata-a", None, None),
             format!("sha256:{}", hex::encode(legacy.finalize()))
+        );
+        assert_ne!(
+            image_content_hash("ext2", "unchanged", "metadata-a", None, None),
+            image_content_hash("ext2", "unchanged", "metadata-b", None, None)
         );
         for format in ["ext2", "gpt-ext2"] {
             assert_ne!(
-                image_content_hash(format, "unchanged", Some(8192), None),
-                image_content_hash(format, "unchanged", None, Some(8192))
+                image_content_hash(format, "unchanged", "metadata-a", Some(8192), None),
+                image_content_hash(format, "unchanged", "metadata-a", None, Some(8192))
             );
             assert_ne!(
-                image_content_hash(format, "unchanged", None, Some(4096)),
-                image_content_hash(format, "unchanged", None, Some(8192))
+                image_content_hash(format, "unchanged", "metadata-a", None, Some(4096)),
+                image_content_hash(format, "unchanged", "metadata-a", None, Some(8192))
             );
             assert_ne!(
-                image_content_hash(format, "unchanged", None, None),
-                image_content_hash(format, "unchanged", Some(8192), None)
+                image_content_hash(format, "unchanged", "metadata-a", None, None),
+                image_content_hash(format, "unchanged", "metadata-a", Some(8192), None)
             );
             assert_ne!(
-                image_content_hash(format, "unchanged", Some(4096), None),
-                image_content_hash(format, "unchanged", Some(8192), None)
+                image_content_hash(format, "unchanged", "metadata-a", Some(4096), None),
+                image_content_hash(format, "unchanged", "metadata-a", Some(8192), None)
             );
         }
     }
@@ -3856,7 +3955,16 @@ to = "/system/scarlet/bin/video_player"
         fs::create_dir_all(staging.join("etc")).unwrap();
         fs::write(staging.join("etc/issue"), "Scarlet\n").unwrap();
         let output = temp.join("rootfs.ext2");
-        build_ext2_from_staging(&staging, &output, "rootfs", None, Some(65), None).unwrap();
+        build_ext2_from_staging(
+            &staging,
+            &output,
+            "rootfs",
+            Ext2Options {
+                size_mib: Some(65),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut file = fs::File::open(&output).unwrap();
         assert_eq!(file.metadata().unwrap().len(), 65 * 1024 * 1024);
         file.seek(SeekFrom::Start(1024)).unwrap();
@@ -3866,6 +3974,101 @@ to = "/system/scarlet/bin/video_player"
         let block_size = 1024u64 << u32::from_le_bytes(superblock[24..28].try_into().unwrap());
         assert_eq!(blocks * block_size, 65 * 1024 * 1024);
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn ext2_metadata_preserves_owners_2038_mtime_special_mode_and_binary_xattrs() {
+        if !command_exists("mke2fs") || !command_exists("debugfs") {
+            eprintln!("skipping ext2 metadata test: mke2fs/debugfs not found");
+            return;
+        }
+        let temp = archive_test_dir("ext2-metadata");
+        let staging = temp.join("staging");
+        fs::create_dir_all(staging.join("etc")).unwrap();
+        fs::write(staging.join("etc/failed"), b"x").unwrap();
+        let capability = vec![0, 0, 0, 2, 0x20, 0, 0, 0, 0xff];
+        let mut metadata = CompositionMetadata::default();
+        metadata
+            .set_entry(
+                PathBuf::from("etc/failed"),
+                NodeMetadata {
+                    uid: 1234,
+                    gid: 2345,
+                    mode: 0o104755,
+                    mtime_sec: 2_147_483_648,
+                    mtime_nsec: 250_000_000,
+                    xattrs: BTreeMap::from([
+                        ("security.capability".to_string(), capability.clone()),
+                        ("user.scarlet".to_string(), vec![0, 0xff, 7]),
+                    ]),
+                    host_owner: false,
+                },
+            )
+            .unwrap();
+        let output = temp.join("rootfs.ext2");
+        build_ext2_from_staging(
+            &staging,
+            &output,
+            "rootfs",
+            Ext2Options {
+                metadata: Some(&metadata),
+                min_size_mib: Some(16),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stat = Command::new("debugfs")
+            .args(["-R", "stat \"/etc/failed\"", output.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let stat_text = String::from_utf8_lossy(&stat.stdout);
+        assert!(stat.status.success(), "{stat_text}");
+        assert!(stat_text.contains("User:  1234"), "{stat_text}");
+        assert!(stat_text.contains("Group:  2345"), "{stat_text}");
+        let mode = stat_text
+            .lines()
+            .find_map(|line| line.split_once("Mode:").map(|(_, value)| value))
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| u32::from_str_radix(value, 8).ok())
+            .expect("ext2 mode");
+        assert_eq!(mode, 0o4755);
+        assert!(
+            stat_text.contains("mtime: 0x80000000:3b9aca01"),
+            "{stat_text}"
+        );
+
+        for (name, expected) in [
+            ("security.capability", capability.as_slice()),
+            ("user.scarlet", &[0, 0xff, 7][..]),
+        ] {
+            let value = temp.join(format!("{name}.xattr"));
+            let dump = Command::new("debugfs")
+                .args([
+                    "-R",
+                    &format!(
+                        "ea_get -f \"{}\" \"/etc/failed\" \"{name}\"",
+                        value.display()
+                    ),
+                    output.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(dump.status.success());
+            assert_eq!(fs::read(value).unwrap(), expected, "{name}");
+        }
+
+        let mut missing = CompositionMetadata::default();
+        missing
+            .set_entry(
+                PathBuf::from("etc/missing"),
+                NodeMetadata::directory(1, 2, 0o755),
+            )
+            .unwrap();
+        let error = apply_ext2_metadata(&output, &missing, None)
+            .expect_err("debugfs lookup errors must not be ignored");
+        assert!(error.contains("File not found"), "{error}");
+        fs::remove_dir_all(&temp).unwrap();
     }
 
     #[test]
@@ -3885,7 +4088,16 @@ to = "/system/scarlet/bin/video_player"
         fs::write(staging.join("etc/issue"), "Scarlet\n").unwrap();
         let output = temp.join("rootfs.img");
 
-        build_gpt_ext2_from_staging(&staging, &output, "rootfs", Some(128), None, None).unwrap();
+        build_gpt_ext2_from_staging(
+            &staging,
+            &output,
+            "rootfs",
+            Ext2Options {
+                min_size_mib: Some(128),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         let disk = gpt::GptConfig::new().open(&output).unwrap();
         let partition = disk.partitions().get(&1).expect("missing partition 1");
@@ -4306,11 +4518,84 @@ to = "/"
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
             header.set_mode(0o644);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
             header.set_cksum();
             builder
                 .append_data(&mut header, path, Cursor::new(content.to_vec()))
                 .unwrap();
         }
+        builder.finish().unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn tar_with_metadata() -> Vec<u8> {
+        use std::io::Cursor;
+
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([
+                ("uid", b"501".as_slice()),
+                ("gid", b"502".as_slice()),
+                ("hdrcharset", b"BINARY".as_slice()),
+                (
+                    "SCHILY.xattr.security.selinux",
+                    b"u:object_r:system_file:s0".as_slice(),
+                ),
+            ])
+            .unwrap();
+        let mut root = tar::Header::new_gnu();
+        root.set_entry_type(tar::EntryType::dir());
+        root.set_size(0);
+        root.set_mode(0o750);
+        root.set_uid(0);
+        root.set_gid(0);
+        root.set_mtime(0);
+        root.set_cksum();
+        builder
+            .append_data(&mut root, "pkg/", Cursor::new(Vec::<u8>::new()))
+            .unwrap();
+
+        let capability = [0, 0, 0, 2, 0x20, 0, 0, 0, 0xff];
+        builder
+            .append_pax_extensions([
+                ("uid", b"1234".as_slice()),
+                ("gid", b"2345".as_slice()),
+                ("mtime", b"1.25".as_slice()),
+                ("hdrcharset", b"BINARY".as_slice()),
+                ("SCHILY.xattr.security.capability", capability.as_slice()),
+            ])
+            .unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.set_size(3);
+        file.set_mode(0o4755);
+        file.set_uid(0);
+        file.set_gid(0);
+        file.set_mtime(0);
+        file.set_cksum();
+        builder
+            .append_data(&mut file, "pkg/etc/cap", Cursor::new(b"cap"))
+            .unwrap();
+
+        builder
+            .append_pax_extensions([
+                ("hdrcharset", b"BINARY".as_slice()),
+                ("SCHILY.xattr.security.capability", capability.as_slice()),
+            ])
+            .unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::hard_link());
+        link.set_size(0);
+        link.set_mode(0o4755);
+        link.set_uid(0);
+        link.set_gid(0);
+        link.set_mtime(0);
+        link.set_link_name("pkg/etc/cap").unwrap();
+        link.set_cksum();
+        builder
+            .append_data(&mut link, "pkg/etc/cap-link", Cursor::new(Vec::<u8>::new()))
+            .unwrap();
         builder.finish().unwrap();
         builder.into_inner().unwrap()
     }
@@ -4348,6 +4633,9 @@ to = "/"
         header.set_entry_type(entry_type);
         header.set_size(0);
         header.set_mode(0o777);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
         header.set_link_name(target).unwrap();
         header.set_cksum();
         builder
@@ -4643,6 +4931,9 @@ to = "/system"
         directory.set_entry_type(tar::EntryType::dir());
         directory.set_size(0);
         directory.set_mode(0o555);
+        directory.set_uid(0);
+        directory.set_gid(0);
+        directory.set_mtime(0);
         directory.set_cksum();
         builder
             .append_data(&mut directory, "licenses", std::io::empty())
@@ -4650,6 +4941,9 @@ to = "/system"
         let mut file = tar::Header::new_gnu();
         file.set_size(7);
         file.set_mode(0o444);
+        file.set_uid(0);
+        file.set_gid(0);
+        file.set_mtime(0);
         file.set_cksum();
         builder
             .append_data(&mut file, "licenses/LICENSE.TXT", &b"license"[..])
@@ -4693,6 +4987,9 @@ to = "/system"
         let mut target_header = tar::Header::new_gnu();
         target_header.set_size(3);
         target_header.set_mode(0o644);
+        target_header.set_uid(0);
+        target_header.set_gid(0);
+        target_header.set_mtime(0);
         target_header.set_cksum();
         builder
             .append_data(
@@ -4706,6 +5003,9 @@ to = "/system"
         link_header.set_entry_type(tar::EntryType::hard_link());
         link_header.set_size(0);
         link_header.set_mode(0o644);
+        link_header.set_uid(0);
+        link_header.set_gid(0);
+        link_header.set_mtime(0);
         link_header.set_link_name("root/kms_swrast_dri.so").unwrap();
         link_header.set_cksum();
         builder
@@ -4728,6 +5028,16 @@ to = "/system"
                 .file_type()
                 .is_file()
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let original = fs::metadata(dest.join("kms_swrast_dri.so")).unwrap();
+            let linked = fs::metadata(dest.join("swrast_dri.so")).unwrap();
+            assert_eq!(
+                (original.dev(), original.ino()),
+                (linked.dev(), linked.ino())
+            );
+        }
         fs::remove_dir_all(&temp).unwrap();
     }
 
@@ -4753,6 +5063,389 @@ to = "/system"
         extract_archive_safe(&archive, ArchiveFormat::Tar, 1, &dest).unwrap();
         assert_eq!(fs::read(dest.join("foo.txt")).unwrap(), b"foo");
         assert_eq!(fs::read(dest.join("sub/bar.txt")).unwrap(), b"bar");
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn archive_metadata_rebases_root_and_preserves_binary_pax_values() {
+        let temp = archive_test_dir("archive-metadata");
+        let archive = write_archive_fixture(&temp, "metadata.tar", &tar_with_metadata());
+        let staging = temp.join("staging");
+        let destination = staging.join("systems/android-aarch64");
+        let mut metadata = CompositionMetadata::default();
+        extract_archive_safe_with_metadata(
+            &archive,
+            ArchiveFormat::Tar,
+            1,
+            &destination,
+            &staging,
+            &mut metadata,
+        )
+        .unwrap();
+
+        let root = metadata
+            .get(Path::new("systems/android-aarch64"))
+            .expect("stripped root metadata");
+        assert_eq!((root.uid, root.gid, root.mode), (501, 502, 0o040750));
+        assert_eq!(
+            root.xattrs.get("security.selinux"),
+            Some(&b"u:object_r:system_file:s0".to_vec())
+        );
+
+        let file = metadata
+            .get(Path::new("systems/android-aarch64/etc/cap"))
+            .expect("file metadata");
+        assert_eq!((file.uid, file.gid, file.mode), (1234, 2345, 0o104755));
+        assert_eq!((file.mtime_sec, file.mtime_nsec), (1, 250_000_000));
+        assert_eq!(
+            file.xattrs.get("security.capability"),
+            Some(&vec![0, 0, 0, 2, 0x20, 0, 0, 0, 0xff])
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let original = fs::metadata(destination.join("etc/cap")).unwrap();
+            let linked = fs::metadata(destination.join("etc/cap-link")).unwrap();
+            assert_eq!(
+                (original.dev(), original.ino()),
+                (linked.dev(), linked.ino())
+            );
+        }
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn stripped_regular_file_does_not_replace_archive_root_directory_metadata() {
+        use std::io::Cursor;
+
+        let temp = archive_test_dir("archive-stripped-file-metadata");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut root = tar::Header::new_gnu();
+        root.set_entry_type(tar::EntryType::dir());
+        root.set_size(0);
+        root.set_mode(0o750);
+        root.set_uid(501);
+        root.set_gid(502);
+        root.set_mtime(0);
+        root.set_cksum();
+        builder
+            .append_data(&mut root, "pkg/", Cursor::new(Vec::<u8>::new()))
+            .unwrap();
+        let mut stray = tar::Header::new_gnu();
+        stray.set_size(5);
+        stray.set_mode(0o600);
+        stray.set_uid(999);
+        stray.set_gid(999);
+        stray.set_mtime(0);
+        stray.set_cksum();
+        builder
+            .append_data(&mut stray, "stray", Cursor::new(b"stray"))
+            .unwrap();
+        builder.finish().unwrap();
+        let archive = write_archive_fixture(&temp, "archive.tar", &builder.into_inner().unwrap());
+        let staging = temp.join("staging");
+        let destination = staging.join("root");
+        let mut metadata = CompositionMetadata::default();
+        extract_archive_safe_with_metadata(
+            &archive,
+            ArchiveFormat::Tar,
+            1,
+            &destination,
+            &staging,
+            &mut metadata,
+        )
+        .unwrap();
+        let root = metadata.get(Path::new("root")).expect("root metadata");
+        assert_eq!((root.uid, root.gid, root.mode), (501, 502, 0o040750));
+        assert!(!destination.join("stray").exists());
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn pax_mtime_parser_is_exact_for_positive_and_negative_fractions() {
+        assert_eq!(parse_pax_mtime(b"1.25").unwrap(), (1, 250_000_000));
+        assert_eq!(parse_pax_mtime(b"-1.25").unwrap(), (-2, 750_000_000));
+        assert_eq!(parse_pax_mtime(b"0.000000001").unwrap(), (0, 1));
+        assert_eq!(parse_pax_mtime(b"-1.000").unwrap(), (-1, 0));
+        assert!(parse_pax_mtime(b"1.0000000001").is_err());
+    }
+
+    #[test]
+    fn later_archive_entry_replaces_metadata_and_clears_old_capabilities() {
+        let temp = archive_test_dir("archive-metadata-overlay");
+        let staging = temp.join("staging");
+        let destination = staging.join("root");
+        let mut metadata = CompositionMetadata::default();
+        let first = write_archive_fixture(&temp, "first.tar", &tar_with_metadata());
+        extract_archive_safe_with_metadata(
+            &first,
+            ArchiveFormat::Tar,
+            1,
+            &destination,
+            &staging,
+            &mut metadata,
+        )
+        .unwrap();
+        let replacement = write_archive_fixture(
+            &temp,
+            "replacement.tar",
+            &tar_bytes(&[("pkg/etc/cap", b"replacement")]),
+        );
+        extract_archive_safe_with_metadata(
+            &replacement,
+            ArchiveFormat::Tar,
+            1,
+            &destination,
+            &staging,
+            &mut metadata,
+        )
+        .unwrap();
+        let file = metadata
+            .get(Path::new("root/etc/cap"))
+            .expect("replacement metadata");
+        assert!(!file.xattrs.contains_key("security.capability"));
+        assert_eq!(file.mode, 0o100644);
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn copy_layer_unlinks_hardlinked_replacement_without_mutating_sibling() {
+        let temp = archive_test_dir("copy-hardlink-overlay");
+        let staging = temp.join("staging");
+        let archive = write_archive_fixture(&temp, "hardlinks.tar", &tar_with_metadata());
+        let mut metadata = CompositionMetadata::default();
+        extract_archive_safe_with_metadata(
+            &archive,
+            ArchiveFormat::Tar,
+            1,
+            &staging.join("root"),
+            &staging,
+            &mut metadata,
+        )
+        .unwrap();
+        let replacement = temp.join("replacement");
+        fs::write(&replacement, b"new").unwrap();
+        let file = ResolvedFile {
+            source: FileSource::Local(replacement),
+            to: "/root/etc/cap".to_string(),
+            template: false,
+        };
+        apply_copy_layer(
+            &file,
+            &staging,
+            &temp.join("cache"),
+            None,
+            &TemplateContext {
+                arch: "aarch64".to_string(),
+                target_triple: "aarch64-unknown-none-elf".to_string(),
+                project: "test".to_string(),
+            },
+            &mut Vec::new(),
+            &mut metadata,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(staging.join("root/etc/cap")).unwrap(), b"new");
+        assert_eq!(fs::read(staging.join("root/etc/cap-link")).unwrap(), b"cap");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let replaced = fs::metadata(staging.join("root/etc/cap")).unwrap();
+            let sibling = fs::metadata(staging.join("root/etc/cap-link")).unwrap();
+            assert_ne!(
+                (replaced.dev(), replaced.ino()),
+                (sibling.dev(), sibling.ino())
+            );
+        }
+        assert!(
+            !metadata
+                .get(Path::new("root/etc/cap"))
+                .unwrap()
+                .xattrs
+                .contains_key("security.capability")
+        );
+        assert!(
+            metadata
+                .get(Path::new("root/etc/cap-link"))
+                .unwrap()
+                .xattrs
+                .contains_key("security.capability")
+        );
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn package_assets_unlink_hardlinked_replacements_and_invalidate_their_metadata() {
+        let temp = archive_test_dir("package-hardlink-overlay");
+        let staging = temp.join("staging");
+        let archive = write_archive_fixture(&temp, "hardlinks.tar", &tar_with_metadata());
+        let mut metadata = CompositionMetadata::default();
+        extract_archive_safe_with_metadata(
+            &archive,
+            ArchiveFormat::Tar,
+            1,
+            &staging.join("root"),
+            &staging,
+            &mut metadata,
+        )
+        .unwrap();
+        let package_source = temp.join("package-source");
+        fs::create_dir_all(package_source.join("etc")).unwrap();
+        fs::write(package_source.join("etc/cap"), b"package").unwrap();
+        let pkg = ResolvedPackage {
+            kind: Some("prebuilt".to_string()),
+            source: None,
+            local_source: None,
+            resolved_rev: None,
+            package_name: None,
+            bin: None,
+            lib: None,
+            subdir: None,
+            features: Vec::new(),
+            default_features: None,
+            from: Some(package_source),
+            to: "/root".to_string(),
+            output: None,
+        };
+        install_package_with_metadata(
+            &staging,
+            &pkg,
+            &temp,
+            "aarch64-unknown-none-elf",
+            "debug",
+            None,
+            &mut metadata,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(staging.join("root/etc/cap")).unwrap(), b"package");
+        assert_eq!(fs::read(staging.join("root/etc/cap-link")).unwrap(), b"cap");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let replaced = fs::metadata(staging.join("root/etc/cap")).unwrap();
+            let sibling = fs::metadata(staging.join("root/etc/cap-link")).unwrap();
+            assert_ne!(
+                (replaced.dev(), replaced.ino()),
+                (sibling.dev(), sibling.ino())
+            );
+        }
+        assert!(
+            !metadata
+                .get(Path::new("root/etc/cap"))
+                .unwrap()
+                .xattrs
+                .contains_key("security.capability")
+        );
+        assert!(
+            metadata
+                .get(Path::new("root/etc/cap-link"))
+                .unwrap()
+                .xattrs
+                .contains_key("security.capability")
+        );
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn image_accounts_own_recorded_home_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let alice: users::User = toml::from_str("name = \"alice\"\nuid = 1000").unwrap();
+        let accounts = users::Accounts::prepare(&[alice], false, temp.path(), &staging).unwrap();
+
+        let mut metadata = CompositionMetadata::default();
+        let mut file = NodeMetadata::directory(0, 0, 0o644);
+        file.mode = 0o100644;
+        file.xattrs
+            .insert("security.capability".into(), vec![1, 2, 3]);
+        metadata
+            .set_entry(PathBuf::from("home/alice/notes"), file)
+            .unwrap();
+        metadata.ensure_parent_directories(Path::new("home/alice/notes"));
+        metadata
+            .set_entry(
+                PathBuf::from("usr/bin/tool"),
+                NodeMetadata::directory(7, 7, 0o750),
+            )
+            .unwrap();
+        let mut host = NodeMetadata::directory(501, 20, 0o755);
+        host.host_owner = true;
+        metadata
+            .set_entry(PathBuf::from("usr/share"), host)
+            .unwrap();
+        accounts.apply_ownership(&mut metadata);
+
+        let notes = metadata.get(Path::new("home/alice/notes")).unwrap();
+        assert_eq!((notes.uid, notes.gid, notes.mode), (1000, 1000, 0o100644));
+        assert_eq!(notes.xattrs.len(), 1);
+        let home = metadata.get(Path::new("home/alice")).unwrap();
+        assert_eq!((home.uid, home.gid, home.mode), (1000, 1000, 0o040700));
+        let parent = metadata.get(Path::new("home")).unwrap();
+        assert_eq!((parent.uid, parent.mode), (0, 0o040755));
+        let other = metadata.get(Path::new("usr/bin/tool")).unwrap();
+        assert_eq!((other.uid, other.gid, other.mode), (7, 7, 0o040750));
+        let host = metadata.get(Path::new("usr/share")).unwrap();
+        assert_eq!((host.uid, host.gid, host.mode), (0, 0, 0o040755));
+    }
+
+    #[test]
+    fn image_metadata_overlay_keeps_source_root_attributes() {
+        let mut source = CompositionMetadata::default();
+        source
+            .set_entry(PathBuf::new(), NodeMetadata::directory(501, 502, 0o750))
+            .unwrap();
+        let mut destination = CompositionMetadata::default();
+        destination
+            .overlay_tree(&source, Path::new("systems/imported"))
+            .unwrap();
+        let root = destination
+            .get(Path::new("systems/imported"))
+            .expect("rebased image root metadata");
+        assert_eq!((root.uid, root.gid, root.mode), (501, 502, 0o040750));
+    }
+
+    #[test]
+    fn image_layer_replaces_uncatalogued_files_without_inheriting_old_xattrs() {
+        let temp = archive_test_dir("image-layer-generated-metadata");
+        let source = temp.join("source");
+        let staging = temp.join("staging");
+        let destination = staging.join("imported");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("generated"), b"new").unwrap();
+        fs::write(destination.join("generated"), b"old").unwrap();
+        let mut metadata = CompositionMetadata::default();
+        let old = NodeMetadata {
+            uid: 111,
+            gid: 222,
+            mode: 0o100755,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            xattrs: BTreeMap::from([("security.capability".to_string(), vec![1, 2, 3])]),
+            host_owner: false,
+        };
+        metadata
+            .set_entry(PathBuf::from("imported/generated"), old)
+            .unwrap();
+        copy_composed_tree(
+            &source,
+            &destination,
+            &staging,
+            Some(&CompositionMetadata::default()),
+            &mut metadata,
+        )
+        .unwrap();
+        assert_eq!(fs::read(destination.join("generated")).unwrap(), b"new");
+        assert!(
+            metadata
+                .get(Path::new("imported/generated"))
+                .unwrap()
+                .xattrs
+                .is_empty()
+        );
         fs::remove_dir_all(&temp).unwrap();
     }
 
@@ -4876,7 +5569,14 @@ to = "/system"
         };
         let staging = temp.join("staging");
         let mut locks = Vec::new();
-        apply_archive_layer(&archive, &staging, &temp.join("cache"), &mut locks).unwrap();
+        apply_archive_layer(
+            &archive,
+            &staging,
+            &temp.join("cache"),
+            &mut locks,
+            &mut CompositionMetadata::default(),
+        )
+        .unwrap();
         assert_eq!(
             fs::read(staging.join("system/foo/etc/issue")).unwrap(),
             b"Scarlet\n"

@@ -16,11 +16,24 @@ to = "/etc/hello"
 format = "ext2"
 output = "rootfs.ext2"
 size-mib = 16
+console-root = true
+
+[[images.ext2.users]]
+name = "alice"
+uid = 1000
 
 [[images.ext2.layers]]
 kind = "copy"
 source = "input:hello"
 to = "/etc/hello"
+
+# Layer-declared owners, modes and xattrs inside and outside an account home.
+[[images.ext2.layers]]
+kind = "archive"
+url = "https://example.invalid/owned.tar"
+sha256 = "sha256:e92ec396329610e142df0b17b1a904f3786bac2dc28985304ffd7552adefa02c"
+format = "tar"
+to = "/"
 
 [images.gpt-ext2]
 format = "gpt-ext2"

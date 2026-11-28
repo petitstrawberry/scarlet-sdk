@@ -148,9 +148,13 @@ Use a process sandbox to enforce network isolation for external tools.
 With identical resolved inputs and a fixed generation environment, `compose`
 generates byte-identical `newc`, `ext2`, `gpt-ext2`, `limine-uefi`, and
 `gpt` images across fresh work directories. It streams the ext2 tree in sorted
-order with root ownership and fixed timestamps. Filesystem UUIDs, directory hash
-seeds, GPT GUIDs, and FAT serials derive from the image inputs. Ext2 and FAT use
-1980-01-01 UTC as their generation epoch.
+order with fixed timestamps and preserved hardlinks. Files are root-owned
+except below configured image account homes, which belong to that account.
+Ownership and mtimes that local copy layers read from the builder's filesystem
+are replaced by root and the generation epoch. Owners, modes, mtimes and xattrs
+declared by archive layers are inputs and are applied to the sealed filesystem.
+Filesystem UUIDs, directory hash seeds, GPT GUIDs, and FAT serials derive from
+the image inputs. Ext2 and FAT use 1980-01-01 UTC as their generation epoch.
 
 Pin the image tool binaries and their configuration. The ext2 path requires
 `mke2fs` with libarchive and tar input on stdin. The FAT path requires mtools

@@ -556,6 +556,7 @@ fn expand_layers(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn expand_manifest(project_dir: &Path) -> Result<ExpandedManifest, String> {
     expand_manifest_for_images(project_dir, &[])
 }

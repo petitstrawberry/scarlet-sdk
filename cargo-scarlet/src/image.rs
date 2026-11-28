@@ -44,7 +44,7 @@ pub(crate) fn build_manifest_image(
                 .join(profile)
                 .join("scarlet");
             if !path.exists() {
-                return Err(format!("kernel ELF not found: {}", path.display()));
+                return Err(format!("BSP executable not found: {}", path.display()));
             }
             path
         }
@@ -127,6 +127,7 @@ pub(crate) fn compose_images(
     } else {
         existing_lock.clone()
     };
+    let mut metadata_by_section: BTreeMap<String, CompositionMetadata> = BTreeMap::new();
 
     for section_name in build_order {
         let section_cfg = expanded
@@ -147,6 +148,14 @@ pub(crate) fn compose_images(
         let staging_dir = project.join(format!(".scarlet/staging/{}", section_name));
         let format = section_cfg.format.as_deref().unwrap_or("");
 
+        if (section_cfg.console_root || !section_cfg.users.is_empty())
+            && !matches!(format, "ext2" | "gpt-ext2")
+        {
+            return Err(format!(
+                "image {section_name}: users require an ext2 filesystem"
+            ));
+        }
+
         eprintln!("cargo-scarlet: staging {}...", section_name);
 
         match format {
@@ -161,6 +170,7 @@ pub(crate) fn compose_images(
                 let cache_dir = project.join(".scarlet/cache/files");
                 let prev_section_lock = existing_lock.sections.get(&section_name);
                 let mut layer_locks: Vec<LayerLock> = Vec::new();
+                let mut metadata = CompositionMetadata::default();
 
                 for layer in &resolved.layers {
                     match layer {
@@ -177,6 +187,7 @@ pub(crate) fn compose_images(
                                 prev_section_lock,
                                 &tpl_ctx,
                                 &mut layer_locks,
+                                &mut metadata,
                             )?;
                         }
                         ResolvedLayer::Archive(archive) => {
@@ -187,6 +198,7 @@ pub(crate) fn compose_images(
                                     path,
                                     &staging_dir,
                                     &mut layer_locks,
+                                    &mut metadata,
                                 )?;
                             } else {
                                 apply_archive_layer(
@@ -194,6 +206,7 @@ pub(crate) fn compose_images(
                                     &staging_dir,
                                     &cache_dir,
                                     &mut layer_locks,
+                                    &mut metadata,
                                 )?;
                             }
                         }
@@ -204,13 +217,14 @@ pub(crate) fn compose_images(
                                         package_lock_matches_input(project, p, pkg).unwrap_or(false)
                                     })
                                 });
-                            if let Some(lock) = install_package(
+                            if let Some(lock) = install_package_with_metadata(
                                 &staging_dir,
                                 pkg,
                                 project,
                                 &target_triple,
                                 profile,
                                 prev_pkg.as_ref(),
+                                &mut metadata,
                             )? {
                                 layer_locks.push(package_lock_to_layer(lock));
                             }
@@ -218,6 +232,7 @@ pub(crate) fn compose_images(
                         ResolvedLayer::App { source, to } => {
                             let destination = staging_dir.join(to.trim_start_matches('/'));
                             ensure_no_symlink_ancestors(&staging_dir, &destination)?;
+                            metadata.invalidate(Path::new(to.trim_start_matches('/')));
                             app::build(
                                 source,
                                 &destination,
@@ -239,27 +254,64 @@ pub(crate) fn compose_images(
                                 check_not_symlink(&dest)?;
                             }
                             if from_staging.is_dir() {
-                                copy_dir_recursive(&from_staging, &dest)?;
+                                copy_composed_tree(
+                                    &from_staging,
+                                    &dest,
+                                    &staging_dir,
+                                    metadata_by_section.get(source),
+                                    &mut metadata,
+                                )?;
                             } else {
                                 let image_path =
                                     image_output_path(project, &expanded.manifest.images, source)?;
                                 copy_path_or_dir(&image_path, &dest)?;
+                                metadata.invalidate(Path::new(to.trim_start_matches('/')));
                             }
                         }
                     }
                 }
 
-                let staging_hash = if artifacts.is_some() {
+                let accounts = if !section_cfg.console_root && section_cfg.users.is_empty() {
+                    None
+                } else {
+                    Some(users::Accounts::prepare(
+                        &section_cfg.users,
+                        section_cfg.console_root,
+                        project,
+                        &staging_dir,
+                    )?)
+                };
+                // Reproducible composition replaces host-read owners and mtimes;
+                // image accounts own their home trees. Reconcile recorded layer
+                // metadata so debugfs does not undo what the guest stream wrote.
+                let mut image_metadata = metadata.clone();
+                if artifacts.is_some() {
+                    image_metadata.normalize_host_entries(IMAGE_EPOCH);
+                }
+                if let Some(users) = &accounts {
+                    users.apply_ownership(&mut image_metadata);
+                }
+                let staging_hash = if let Some(users) = &accounts {
+                    let mut hash = Sha256::new();
+                    hash.update(b"scarlet-image-users-v2");
+                    let mtime = if artifacts.is_some() { IMAGE_EPOCH } else { 0 };
+                    write_guest_tree(&staging_dir, Some(users), mtime, &mut hash)
+                        .map_err(|e| format!("hash guest tree: {e}"))?;
+                    format!("sha256:{:x}", hash.finalize())
+                } else if artifacts.is_some() {
                     inputs::digest(&staging_dir)?
                 } else {
                     sha256_dir(&staging_dir)?
                 };
+                let metadata_hash = image_metadata.digest();
                 let image_hash = image_content_hash(
                     format,
                     &staging_hash,
+                    &metadata_hash,
                     section_cfg.min_size_mib,
                     section_cfg.size_mib,
                 );
+                metadata_by_section.insert(section_name.clone(), metadata.clone());
 
                 let existing_section_lock = existing_lock.sections.get(&section_name);
                 if artifacts.is_none()
@@ -286,6 +338,27 @@ pub(crate) fn compose_images(
                 eprintln!("cargo-scarlet: generating {} image...", section_name);
 
                 let seed = artifacts.map(|_| format!("{section_name}\0{image_hash}"));
+                // Publish provisioned images only after all content and ownership
+                // have been written, retaining the prior bootable image on failure.
+                let temporary = if accounts.is_some() {
+                    let parent = output_path.parent().ok_or("image output has no parent")?;
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("create image directory: {e}"))?;
+                    Some(tempfile::tempdir_in(parent).map_err(|e| format!("stage image: {e}"))?)
+                } else {
+                    None
+                };
+                let pending = temporary
+                    .as_ref()
+                    .map(|dir| dir.path().join("filesystem.img"));
+                let destination = pending.as_deref().unwrap_or(&output_path);
+                let ext2_options = Ext2Options {
+                    metadata: Some(&image_metadata),
+                    accounts: accounts.as_ref(),
+                    min_size_mib: section_cfg.min_size_mib,
+                    size_mib: section_cfg.size_mib,
+                    seed: seed.as_deref(),
+                };
                 match format {
                     "newc" => {
                         build_initramfs_newc_from_staging(&staging_dir, &output_path)?;
@@ -298,24 +371,25 @@ pub(crate) fn compose_images(
                     "ext2" => {
                         build_ext2_from_staging(
                             &staging_dir,
-                            &output_path,
+                            destination,
                             &section_name,
-                            section_cfg.min_size_mib,
-                            section_cfg.size_mib,
-                            seed.as_deref(),
+                            ext2_options,
                         )?;
                     }
                     "gpt-ext2" => {
                         build_gpt_ext2_from_staging(
                             &staging_dir,
-                            &output_path,
+                            destination,
                             &section_name,
-                            section_cfg.min_size_mib,
-                            section_cfg.size_mib,
-                            seed.as_deref(),
+                            ext2_options,
                         )?;
                     }
                     _ => unreachable!(),
+                }
+
+                if let Some(pending) = pending {
+                    fs::rename(pending, &output_path)
+                        .map_err(|e| format!("publish provisioned image: {e}"))?;
                 }
 
                 write_image_stamp(project, &section_name, &output_path, &image_hash)?;

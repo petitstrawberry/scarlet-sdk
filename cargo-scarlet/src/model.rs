@@ -184,6 +184,10 @@ pub(crate) struct BspConfig<'a> {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ManifestImageSection {
+    #[serde(default, rename = "console-root")]
+    pub(crate) console_root: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) users: Vec<crate::users::User>,
     pub(crate) format: Option<String>,
     pub(crate) output: Option<String>,
     /// Minimum ext2 filesystem size; the content-based estimate can exceed it.

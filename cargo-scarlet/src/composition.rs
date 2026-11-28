@@ -57,13 +57,16 @@ pub(crate) fn topo_sort_images(
 pub(crate) fn image_content_hash(
     format: &str,
     staging_hash: &str,
+    metadata_hash: &str,
     min_size_mib: Option<u64>,
     size_mib: Option<u64>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("format={format}\n").as_bytes());
     hasher.update(format!("staging={staging_hash}\n").as_bytes());
-    // Keep existing image hashes unchanged when no minimum was requested.
+    hasher.update(format!("metadata={metadata_hash}\n").as_bytes());
+    // Size constraints participate only when explicitly selected. Composed
+    // metadata is always hashed because it changes the sealed filesystem.
     if let Some(size) = min_size_mib {
         hasher.update(format!("min-size-mib={size}\n").as_bytes());
     }
@@ -407,13 +410,23 @@ pub(crate) fn gpt_partition_type(type_name: &str) -> Result<gpt::partition_types
     }
 }
 
+/// How one ext2 filesystem is sized, populated and sealed.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ext2Options<'a> {
+    /// Recorded layer ownership, modes, mtimes and xattrs applied after mke2fs.
+    pub(crate) metadata: Option<&'a CompositionMetadata>,
+    pub(crate) accounts: Option<&'a users::Accounts>,
+    pub(crate) min_size_mib: Option<u64>,
+    pub(crate) size_mib: Option<u64>,
+    /// Reproducible composition seed; `None` keeps the legacy host-tree copy.
+    pub(crate) seed: Option<&'a str>,
+}
+
 pub(crate) fn build_gpt_ext2_from_staging(
     staging_dir: &Path,
     output_path: &Path,
     section_name: &str,
-    min_size_mib: Option<u64>,
-    size_mib: Option<u64>,
-    seed: Option<&str>,
+    options: Ext2Options<'_>,
 ) -> Result<(), String> {
     let output_parent = output_path
         .parent()
@@ -436,14 +449,7 @@ pub(crate) fn build_gpt_ext2_from_staging(
 
     let result = (|| {
         let partition_image = work_dir.join("rootfs.ext2");
-        build_ext2_from_staging(
-            staging_dir,
-            &partition_image,
-            section_name,
-            min_size_mib,
-            size_mib,
-            seed,
-        )?;
+        build_ext2_from_staging(staging_dir, &partition_image, section_name, options)?;
 
         let partition_size = file_size(&partition_image)?;
         let partition_lbas = partition_size.div_ceil(GPT_SECTOR_SIZE);
@@ -485,7 +491,10 @@ pub(crate) fn build_gpt_ext2_from_staging(
         let mut gpt_disk = gpt::GptConfig::new()
             .writable(true)
             .logical_block_size(gpt::disk::LogicalBlockSize::Lb512)
-            .create_from_device(disk_file, seed.map(|seed| image_uuid(seed, "gpt-disk")))
+            .create_from_device(
+                disk_file,
+                options.seed.map(|seed| image_uuid(seed, "gpt-disk")),
+            )
             .map_err(|e| format!("failed to create GPT: {e}"))?;
         gpt_disk
             .add_partition_at(
@@ -497,7 +506,7 @@ pub(crate) fn build_gpt_ext2_from_staging(
                 0,
             )
             .map_err(|e| format!("failed to add GPT partition: {e}"))?;
-        set_partition_guids(&mut gpt_disk, seed)?;
+        set_partition_guids(&mut gpt_disk, options.seed)?;
         let mut disk_file = gpt_disk
             .write()
             .map_err(|e| format!("failed to write GPT: {e}"))?;
@@ -574,10 +583,17 @@ pub(crate) fn build_ext2_from_staging(
     staging_dir: &Path,
     output_path: &Path,
     section_name: &str,
-    min_size_mib: Option<u64>,
-    size_mib: Option<u64>,
-    seed: Option<&str>,
+    options: Ext2Options<'_>,
 ) -> Result<(), String> {
+    let Ext2Options {
+        metadata,
+        accounts,
+        min_size_mib,
+        size_mib,
+        seed,
+    } = options;
+    let empty = CompositionMetadata::default();
+    let metadata = metadata.unwrap_or(&empty);
     let source_kb = if seed.is_some() {
         staging_size_kib(staging_dir)?
     } else {
@@ -593,6 +609,9 @@ pub(crate) fn build_ext2_from_staging(
             .parse()
             .unwrap_or(0)
     };
+    let source_kb = source_kb
+        .checked_add(metadata.ext2_overhead_kib())
+        .ok_or("ext2 metadata size overflow")?;
     let size_kb = ext2_size_kib(source_kb, min_size_mib, size_mib)?;
 
     if let Some(parent) = output_path.parent() {
@@ -628,7 +647,9 @@ pub(crate) fn build_ext2_from_staging(
         "-L",
         "SCARLET_ROOT",
     ]);
-    if let Some(seed) = seed {
+    // Reproducible composition and image accounts stream a guest tree that
+    // does not carry host owners; legacy images copy the staging directory.
+    let streamed_mtime = if let Some(seed) = seed {
         let uuid = image_uuid(seed, "ext2-filesystem");
         let hash_seed = image_uuid(seed, "ext2-directory");
         mke2fs
@@ -637,36 +658,43 @@ pub(crate) fn build_ext2_from_staging(
                 "-E",
                 &format!("no_copy_xattrs,root_owner=0:0,hash_seed={hash_seed}"),
             ])
-            .args(["-d", "-"])
             .env("E2FSPROGS_FAKE_TIME", IMAGE_EPOCH.to_string())
             .env("SOURCE_DATE_EPOCH", IMAGE_EPOCH.to_string())
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::piped());
+            .env("LC_ALL", "C");
+        Some(IMAGE_EPOCH)
+    } else if accounts.is_some() {
+        mke2fs.args(["-E", "no_copy_xattrs"]);
+        Some(0)
     } else {
         mke2fs.args(["-E", "no_copy_xattrs", "-d"]).arg(staging_dir);
+        None
+    };
+    if streamed_mtime.is_some() {
+        mke2fs.args(["-d", "-"]).stdin(Stdio::piped());
     }
     let mut child = mke2fs
         .arg(output_path)
         .spawn()
         .map_err(|e| format!("failed to run mke2fs: {e}"))?;
-    let tar_result = child.stdin.take().map(|stdin| {
-        let mut archive = tar::Builder::new(stdin);
-        append_staging_tar(&mut archive, staging_dir, staging_dir)?;
-        archive
-            .finish()
-            .map_err(|e| format!("failed to finish filesystem tar stream: {e}"))
-    });
+    let tar_result = match (child.stdin.take(), streamed_mtime) {
+        (Some(stdin), Some(mtime)) => Some(
+            write_guest_tree(staging_dir, accounts, mtime, std::io::BufWriter::new(stdin))
+                .map_err(|e| format!("failed to stream ext2 guest tree: {e}")),
+        ),
+        _ => None,
+    };
     let status = child
         .wait()
         .map_err(|e| format!("failed to wait for mke2fs: {e}"))?;
     if !status.success() {
-        return Err(if seed.is_some() {
-            "mke2fs failed; artifact composition requires mke2fs with tar input support".into()
+        return Err(if streamed_mtime.is_some() {
+            "mke2fs failed; this image requires mke2fs with tar input support".into()
         } else {
             "mke2fs failed".into()
         });
     }
     tar_result.transpose()?;
+    apply_ext2_metadata(output_path, metadata, seed.map(|_| IMAGE_EPOCH))?;
 
     eprintln!(
         "cargo-scarlet: wrote {} to {} ({}KB, source={}KB)",
@@ -679,7 +707,7 @@ pub(crate) fn build_ext2_from_staging(
 }
 
 // 1980-01-01 UTC is also representable by FAT filesystems.
-const IMAGE_EPOCH: u64 = 315_532_800;
+pub(crate) const IMAGE_EPOCH: u64 = 315_532_800;
 
 fn staging_size_kib(dir: &Path) -> Result<u64, String> {
     let mut size = 4u64;
@@ -699,38 +727,91 @@ fn staging_size_kib(dir: &Path) -> Result<u64, String> {
     Ok(size)
 }
 
-fn append_staging_tar<W: Write>(
+/// Stream a staging tree as the guest filesystem: sorted entries, a fixed
+/// mtime, guest owners (root, or the image account that owns a home) and
+/// preserved hardlinks, followed by the account database when provisioned.
+/// The same bytes feed mke2fs and the image content hash.
+pub(crate) fn write_guest_tree<W: Write>(
+    staging_dir: &Path,
+    accounts: Option<&users::Accounts>,
+    mtime: u64,
+    out: W,
+) -> std::io::Result<()> {
+    let mut archive = tar::Builder::new(out);
+    let mut links = BTreeMap::new();
+    append_guest_tree(
+        &mut archive,
+        staging_dir,
+        Path::new(""),
+        accounts,
+        mtime,
+        &mut links,
+    )?;
+    if let Some(accounts) = accounts {
+        let records = accounts.records();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o600);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(mtime);
+        header.set_size(records.len() as u64);
+        archive.append_data(&mut header, "etc/scarlet-users", records)?;
+    }
+    archive.into_inner()?.flush()
+}
+
+fn append_guest_tree<W: Write>(
     archive: &mut tar::Builder<W>,
     root: &Path,
     dir: &Path,
-) -> Result<(), String> {
-    for entry in sorted_dir_entries(dir)? {
-        let path = entry.path();
-        let name = path.strip_prefix(root).map_err(|e| e.to_string())?;
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    accounts: Option<&users::Accounts>,
+    mtime: u64,
+    links: &mut BTreeMap<(u64, u64, u32, u32), PathBuf>,
+) -> std::io::Result<()> {
+    let entries = sorted_dir_entries(&root.join(dir)).map_err(std::io::Error::other)?;
+    for entry in entries {
+        let name = dir.join(entry.file_name());
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let (uid, gid) = accounts.map_or((0, 0), |accounts| accounts.owner(&name));
         let mut header = tar::Header::new_gnu();
         header.set_mode(unix_mode(&metadata));
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(IMAGE_EPOCH);
+        header.set_uid(uid.into());
+        header.set_gid(gid.into());
+        header.set_mtime(mtime);
         header.set_size(0);
-        let appended = if metadata.is_dir() {
+        if metadata.is_dir() {
+            if let Some(mode) = accounts.and_then(|accounts| accounts.directory_mode(&name)) {
+                header.set_mode(mode);
+            }
             header.set_entry_type(tar::EntryType::Directory);
-            archive.append_data(&mut header, name, std::io::empty())
+            archive.append_data(&mut header, &name, std::io::empty())?;
+            append_guest_tree(archive, root, &name, accounts, mtime, links)?;
         } else if metadata.file_type().is_symlink() {
             header.set_entry_type(tar::EntryType::Symlink);
-            fs::read_link(&path).and_then(|target| archive.append_link(&mut header, name, target))
+            archive.append_link(&mut header, &name, fs::read_link(entry.path())?)?;
         } else if metadata.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() > 1 {
+                    let key = (metadata.dev(), metadata.ino(), uid, gid);
+                    if let Some(first) = links.get(&key) {
+                        header.set_entry_type(tar::EntryType::Link);
+                        archive.append_link(&mut header, &name, first)?;
+                        continue;
+                    }
+                    links.insert(key, name.clone());
+                }
+            }
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(metadata.len());
-            fs::File::open(&path).and_then(|file| archive.append_data(&mut header, name, file))
+            archive.append_data(&mut header, &name, fs::File::open(entry.path())?)?;
         } else {
-            return Err(format!("unsupported filesystem input: {}", path.display()));
-        };
-        appended.map_err(|e| format!("failed to archive {}: {e}", path.display()))?;
-        if metadata.is_dir() {
-            append_staging_tar(archive, root, &path)?;
+            return Err(std::io::Error::other(format!(
+                "unsupported filesystem input: {}",
+                name.display()
+            )));
         }
     }
     Ok(())
@@ -743,6 +824,35 @@ pub(crate) fn file_size(path: &Path) -> Result<u64, String> {
 }
 
 pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive_inner(src, dst, &mut BTreeMap::new())
+}
+
+pub(crate) fn copy_composed_tree(
+    source: &Path,
+    destination: &Path,
+    staging_root: &Path,
+    source_metadata: Option<&CompositionMetadata>,
+    metadata: &mut CompositionMetadata,
+) -> Result<(), String> {
+    let relative = destination
+        .strip_prefix(staging_root)
+        .map_err(|_| "image layer destination is outside staging root".to_string())?;
+    copy_dir_recursive(source, destination)?;
+    // Generated application files may have no explicit source record. Clear
+    // metadata of every replaced node before restoring the source's records.
+    metadata.ensure_parent_directories(relative);
+    metadata.capture_tree(source, relative)?;
+    if let Some(source_metadata) = source_metadata {
+        metadata.overlay_tree(source_metadata, relative)?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    hardlinks: &mut BTreeMap<(u64, u64), PathBuf>,
+) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
     for entry in
         fs::read_dir(src).map_err(|e| format!("failed to read_dir {}: {e}", src.display()))?
@@ -762,8 +872,30 @@ pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
                 )
             })?;
         } else if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_dir_recursive_inner(&src_path, &dst_path, hardlinks)?;
         } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = fs::metadata(&src_path)
+                    .map_err(|e| format!("failed to stat {}: {e}", src_path.display()))?;
+                if metadata.nlink() > 1 {
+                    let key = (metadata.dev(), metadata.ino());
+                    if let Some(first) = hardlinks.get(&key) {
+                        remove_existing_path(&dst_path)?;
+                        fs::hard_link(first, &dst_path).map_err(|e| {
+                            format!(
+                                "failed to preserve hardlink {} -> {}: {e}",
+                                src_path.display(),
+                                first.display()
+                            )
+                        })?;
+                        continue;
+                    }
+                    hardlinks.insert(key, dst_path.clone());
+                }
+            }
+            remove_existing_path(&dst_path)?;
             fs::copy(&src_path, &dst_path).map_err(|e| {
                 format!(
                     "failed to copy {} -> {}: {e}",
@@ -924,11 +1056,129 @@ pub(crate) fn archive_symlink_target_path(
     }
 }
 
+pub(crate) fn archive_node_metadata<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+) -> Result<NodeMetadata, String> {
+    let entry_type = entry.header().entry_type();
+    let file_type = if entry_type.is_dir() {
+        0o040000
+    } else if entry_type.is_symlink() {
+        0o120000
+    } else {
+        0o100000
+    };
+    let uid = u32::try_from(
+        entry
+            .header()
+            .uid()
+            .map_err(|error| format!("failed to read archive uid: {error}"))?,
+    )
+    .map_err(|_| "archive uid exceeds ext2's 32-bit range".to_string())?;
+    let gid = u32::try_from(
+        entry
+            .header()
+            .gid()
+            .map_err(|error| format!("failed to read archive gid: {error}"))?,
+    )
+    .map_err(|_| "archive gid exceeds ext2's 32-bit range".to_string())?;
+    let mode = file_type
+        | (entry
+            .header()
+            .mode()
+            .map_err(|error| format!("failed to read archive mode: {error}"))?
+            & 0o7777);
+    let mut mtime_sec = i64::try_from(
+        entry
+            .header()
+            .mtime()
+            .map_err(|error| format!("failed to read archive mtime: {error}"))?,
+    )
+    .map_err(|_| "archive mtime exceeds the supported range".to_string())?;
+    let mut mtime_nsec = 0;
+    let mut xattrs = BTreeMap::new();
+    if let Some(extensions) = entry
+        .pax_extensions()
+        .map_err(|error| format!("failed to read archive PAX headers: {error}"))?
+    {
+        for extension in extensions {
+            let extension = extension
+                .map_err(|error| format!("failed to parse archive PAX header: {error}"))?;
+            let key = extension
+                .key()
+                .map_err(|_| "archive PAX key is not UTF-8".to_string())?;
+            if key == "mtime" {
+                (mtime_sec, mtime_nsec) = parse_pax_mtime(extension.value_bytes())?;
+            } else if let Some(name) = key.strip_prefix("SCHILY.xattr.") {
+                if name.is_empty() || name.contains(['\0', '\n', '\r']) {
+                    return Err("archive PAX xattr has an invalid name".to_string());
+                }
+                xattrs.insert(name.to_string(), extension.value_bytes().to_vec());
+            }
+        }
+    }
+    Ok(NodeMetadata {
+        uid,
+        gid,
+        mode,
+        mtime_sec,
+        mtime_nsec,
+        xattrs,
+        host_owner: false,
+    })
+}
+
+pub(crate) fn parse_pax_mtime(value: &[u8]) -> Result<(i64, u32), String> {
+    let text = core::str::from_utf8(value)
+        .map_err(|_| "archive PAX mtime is not valid decimal text".to_string())?;
+    let (negative, magnitude) = if let Some(value) = text.strip_prefix('-') {
+        (true, value)
+    } else {
+        (false, text.strip_prefix('+').unwrap_or(text))
+    };
+    let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+    if whole.is_empty() || !whole.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid archive PAX mtime {text:?}"));
+    }
+    if fraction.len() > 9 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("archive PAX mtime {text:?} has invalid precision"));
+    }
+    let whole: i64 = whole
+        .parse()
+        .map_err(|_| format!("archive PAX mtime {text:?} is out of range"))?;
+    let nanos = if fraction.is_empty() {
+        0u32
+    } else {
+        format!("{fraction:0<9}")
+            .parse::<u32>()
+            .map_err(|_| format!("invalid archive PAX mtime {text:?}"))?
+    };
+    if negative && nanos != 0 {
+        let seconds = whole
+            .checked_neg()
+            .and_then(|value| value.checked_sub(1))
+            .ok_or_else(|| format!("archive PAX mtime {text:?} is out of range"))?;
+        Ok((seconds, 1_000_000_000 - nanos))
+    } else if negative && whole == i64::MIN {
+        Err(format!("archive PAX mtime {text:?} is out of range"))
+    } else {
+        Ok((if negative { -whole } else { whole }, nanos))
+    }
+}
+
 pub(crate) fn extract_archive_entries<R: Read>(
     archive: &mut tar::Archive<R>,
     strip_components: usize,
     dest_root: &Path,
+    staging_root: &Path,
+    metadata: &mut CompositionMetadata,
 ) -> Result<(), String> {
+    let destination_prefix = dest_root.strip_prefix(staging_root).map_err(|_| {
+        format!(
+            "archive destination {} is outside staging root {}",
+            dest_root.display(),
+            staging_root.display()
+        )
+    })?;
     let mut directory_modes = BTreeMap::new();
     for entry in archive
         .entries()
@@ -942,9 +1192,26 @@ pub(crate) fn extract_archive_entries<R: Read>(
         if entry.path_bytes().starts_with(b"/") {
             return Err(format!("refusing absolute archive path {}", path.display()));
         }
-        let Some(relative) = archive_entry_relative_path(&path, strip_components)? else {
+        let relative = archive_entry_relative_path(&path, strip_components)?;
+        let metadata_path = relative.as_deref().map_or_else(
+            || destination_prefix.to_path_buf(),
+            |relative| destination_prefix.join(relative),
+        );
+        let Some(relative) = relative else {
+            if entry.header().entry_type().is_dir()
+                && path
+                    .components()
+                    .filter(|component| matches!(component, Component::Normal(_)))
+                    .count()
+                    == strip_components
+            {
+                metadata.ensure_parent_directories(&metadata_path);
+                metadata.set_entry(metadata_path, archive_node_metadata(&mut entry)?)?;
+            }
             continue;
         };
+        metadata.ensure_parent_directories(&metadata_path);
+        let node_metadata = archive_node_metadata(&mut entry)?;
         let dest = dest_root.join(relative);
         if !dest.starts_with(dest_root) || !lexical_contains(dest_root, &dest) {
             return Err(format!(
@@ -1005,9 +1272,9 @@ pub(crate) fn extract_archive_entries<R: Read>(
                 .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
             ensure_no_symlink_ancestors(dest_root, &dest)?;
             remove_existing_path(&dest)?;
-            fs::copy(&target_dest, &dest).map_err(|error| {
+            fs::hard_link(&target_dest, &dest).map_err(|error| {
                 format!(
-                    "failed to materialize hardlink {} -> {}: {error}",
+                    "failed to create hardlink {} -> {}: {error}",
                     path.display(),
                     target.display()
                 )
@@ -1023,6 +1290,7 @@ pub(crate) fn extract_archive_entries<R: Read>(
                         dest.display()
                     )
                 })?;
+            metadata.set_entry(metadata_path, node_metadata)?;
             continue;
         }
         if !entry_type.is_file() && !entry_type.is_dir() && !entry_type.is_symlink() {
@@ -1056,6 +1324,7 @@ pub(crate) fn extract_archive_entries<R: Read>(
                 .map_err(|error| {
                     format!("failed to set permissions on {}: {error}", dest.display())
                 })?;
+            metadata.set_entry(metadata_path, node_metadata)?;
         } else if entry_type.is_dir() {
             ensure_no_symlink_ancestors(dest_root, &dest)?;
             fs::create_dir_all(&dest)
@@ -1073,6 +1342,7 @@ pub(crate) fn extract_archive_entries<R: Read>(
             )
             .map_err(|error| format!("failed to set permissions on {}: {error}", dest.display()))?;
             directory_modes.insert(dest, mode);
+            metadata.set_entry(metadata_path, node_metadata)?;
         } else {
             let target = entry
                 .link_name()
@@ -1106,6 +1376,7 @@ pub(crate) fn extract_archive_entries<R: Read>(
                     target.display()
                 )
             })?;
+            metadata.set_entry(metadata_path, node_metadata)?;
         }
     }
     // Restrict children before their parents, so a parent without search
@@ -1119,11 +1390,30 @@ pub(crate) fn extract_archive_entries<R: Read>(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn extract_archive_safe(
     archive_path: &Path,
     format: ArchiveFormat,
     strip_components: usize,
     dest_root: &Path,
+) -> Result<(), String> {
+    extract_archive_safe_with_metadata(
+        archive_path,
+        format,
+        strip_components,
+        dest_root,
+        dest_root,
+        &mut CompositionMetadata::default(),
+    )
+}
+
+pub(crate) fn extract_archive_safe_with_metadata(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    strip_components: usize,
+    dest_root: &Path,
+    staging_root: &Path,
+    metadata: &mut CompositionMetadata,
 ) -> Result<(), String> {
     let dest_root = if dest_root.is_absolute() {
         dest_root.to_path_buf()
@@ -1141,23 +1431,47 @@ pub(crate) fn extract_archive_safe(
     match format {
         ArchiveFormat::Tar => {
             let mut archive = tar::Archive::new(file);
-            extract_archive_entries(&mut archive, strip_components, &dest_root)
+            extract_archive_entries(
+                &mut archive,
+                strip_components,
+                &dest_root,
+                staging_root,
+                metadata,
+            )
         }
         ArchiveFormat::TarGz => {
             let decoder = flate2::read::GzDecoder::new(file);
             let mut archive = tar::Archive::new(decoder);
-            extract_archive_entries(&mut archive, strip_components, &dest_root)
+            extract_archive_entries(
+                &mut archive,
+                strip_components,
+                &dest_root,
+                staging_root,
+                metadata,
+            )
         }
         ArchiveFormat::TarZst => {
             let decoder = zstd::stream::Decoder::new(file)
                 .map_err(|error| format!("failed to open zstd archive: {error}"))?;
             let mut archive = tar::Archive::new(decoder);
-            extract_archive_entries(&mut archive, strip_components, &dest_root)
+            extract_archive_entries(
+                &mut archive,
+                strip_components,
+                &dest_root,
+                staging_root,
+                metadata,
+            )
         }
         ArchiveFormat::TarXz => {
             let decoder = xz2::read::XzDecoder::new(file);
             let mut archive = tar::Archive::new(decoder);
-            extract_archive_entries(&mut archive, strip_components, &dest_root)
+            extract_archive_entries(
+                &mut archive,
+                strip_components,
+                &dest_root,
+                staging_root,
+                metadata,
+            )
         }
     }
 }
@@ -1175,9 +1489,10 @@ pub(crate) fn apply_archive_layer(
     staging_dir: &Path,
     cache_dir: &Path,
     layer_locks: &mut Vec<LayerLock>,
+    metadata: &mut CompositionMetadata,
 ) -> Result<(), String> {
     let archive_path = fetch_archive_by_sha256(&archive.url, &archive.sha256, cache_dir)?;
-    apply_local_archive_layer(archive, &archive_path, staging_dir, layer_locks)
+    apply_local_archive_layer(archive, &archive_path, staging_dir, layer_locks, metadata)
 }
 
 pub(crate) fn apply_local_archive_layer(
@@ -1185,13 +1500,16 @@ pub(crate) fn apply_local_archive_layer(
     archive_path: &Path,
     staging_dir: &Path,
     layer_locks: &mut Vec<LayerLock>,
+    metadata: &mut CompositionMetadata,
 ) -> Result<(), String> {
     let dest_root = archive_destination(staging_dir, &archive.to)?;
-    extract_archive_safe(
+    extract_archive_safe_with_metadata(
         archive_path,
         archive.format.clone(),
         archive.strip_components,
         &dest_root,
+        staging_dir,
+        metadata,
     )?;
     layer_locks.push(LayerLock::Archive {
         source: LockPackageSource::archive(archive.url.clone(), archive.sha256.clone()),
@@ -1210,6 +1528,7 @@ pub(crate) fn apply_copy_layer(
     prev_section_lock: Option<&SectionLock>,
     tpl_ctx: &TemplateContext,
     layer_locks: &mut Vec<LayerLock>,
+    metadata: &mut CompositionMetadata,
 ) -> Result<(), String> {
     let local_path = match &file.source {
         FileSource::Local(p) => p.clone(),
@@ -1231,16 +1550,21 @@ pub(crate) fn apply_copy_layer(
     };
 
     let dest = staging_dir.join(file.to.trim_start_matches('/'));
+    let destination_relative = Path::new(file.to.trim_start_matches('/'));
+    metadata.ensure_parent_directories(destination_relative);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     if local_path.is_dir() {
         copy_dir_recursive(&local_path, &dest)?;
+        metadata.capture_tree(&local_path, destination_relative)?;
     } else if file.template {
+        metadata.invalidate(destination_relative);
         let content = fs::read_to_string(&local_path)
             .map_err(|e| format!("failed to read template {}: {e}", local_path.display()))?;
         let expanded = tpl_ctx.expand(&content);
+        remove_existing_path(&dest)?;
         fs::write(&dest, expanded).map_err(|e| {
             format!(
                 "failed to write template {} -> {}: {e}",
@@ -1248,8 +1572,11 @@ pub(crate) fn apply_copy_layer(
                 dest.display()
             )
         })?;
+        metadata.capture_node(&local_path, destination_relative)?;
     } else {
+        metadata.invalidate(destination_relative);
         copy_path_or_dir(&local_path, &dest)?;
+        metadata.capture_node(&local_path, destination_relative)?;
     }
 
     Ok(())
@@ -1324,6 +1651,7 @@ pub(crate) fn copy_path_or_dir(source: &Path, dest: &Path) -> Result<(), String>
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
+        remove_existing_path(dest)?;
         fs::copy(source, dest).map_err(|e| {
             format!(
                 "failed to copy {} -> {}: {e}",

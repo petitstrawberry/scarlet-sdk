@@ -151,16 +151,32 @@
               project = ./nix/tests/project;
               target = "aarch64-unknown-none-elf";
               bindings."input:hello" = pkgs.writeText "hello" "Scarlet artifact composition\n";
+              bindings."https://example.invalid/owned.tar" = ./nix/tests/owned.tar;
               kernel = pkgs.writeText "fixture-kernel" "kernel payload\n";
               limineEfi = pkgs.writeText "fixture-efi" "EFI payload\n";
             };
             first = buildImage "scarlet-image-reproducibility-first";
             second = buildImage "scarlet-image-reproducibility-second";
           in
-          pkgs.runCommand "scarlet-image-reproducibility" { } ''
+          pkgs.runCommand "scarlet-image-reproducibility" { nativeBuildInputs = [ pkgs.e2fsprogs ]; } ''
             for image in rootfs.cpio rootfs.ext2 rootfs.gpt boot.fat disk.img; do
               cmp "${first}/$image" "${second}/$image"
             done
+            # Accounts and archive metadata survive the reproducible ext2 path.
+            expect() {
+              stat=$(debugfs -R "stat $1" "${first}/rootfs.ext2" 2>/dev/null)
+              for field in "User: *$2 " "Group: *$3 " "Mode: *$4 "; do
+                echo "$stat" | grep -q "$field" || { echo "$1: want $field"; echo "$stat"; exit 1; }
+              done
+            }
+            expect /etc 0 0 0755
+            expect /etc/hello 0 0 0444
+            expect /etc/scarlet-users 0 0 0600
+            expect /home 0 0 0755
+            expect /home/alice 1000 1000 0700
+            expect /home/alice/data 1000 1000 0640
+            expect /opt/tool 1234 1235 0750
+            debugfs -R "ea_list /opt/tool" "${first}/rootfs.ext2" 2>/dev/null | grep -q user.scarlet
             touch "$out"
           '';
         scarlet-libc = (mkSystem system).packages.scarlet-native-runtime.tests.libc;

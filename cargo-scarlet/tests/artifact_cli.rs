@@ -159,6 +159,9 @@ fn external_binding_preserves_uri_and_hash_and_materializes_an_archive() {
     let mut header = tar::Header::new_gnu();
     header.set_size(7);
     header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
     header.set_cksum();
     archive
         .append_data(&mut header, "lib/example.so", &b"library"[..])

@@ -243,6 +243,18 @@ pub(crate) fn refresh_bsp_lock(project: &Path, bsp_root: &Path) -> Result<(), St
     Ok(())
 }
 
+pub(crate) fn is_elf_binary(path: &Path) -> Result<bool, String> {
+    let mut magic = [0; 4];
+    match fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)) {
+        Ok(()) => Ok(magic == *b"\x7fELF"),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(format!(
+            "failed to read BSP executable {}: {error}",
+            path.display()
+        )),
+    }
+}
+
 pub(crate) fn inject_ksym_section_manifest(
     project: &Path,
     expanded: &ExpandedManifest,
@@ -269,6 +281,10 @@ pub(crate) fn inject_ksym_section_manifest(
             "cargo-scarlet: ksym: binary not found at {}, skipping",
             binary_path.display()
         );
+        return Ok(());
+    }
+
+    if !is_elf_binary(&binary_path)? {
         return Ok(());
     }
 
