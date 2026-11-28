@@ -31,7 +31,7 @@ to = "/etc/hello"
 [[images.ext2.layers]]
 kind = "archive"
 url = "https://example.invalid/owned.tar"
-sha256 = "sha256:e92ec396329610e142df0b17b1a904f3786bac2dc28985304ffd7552adefa02c"
+sha256 = "sha256:5a1e0ff8385437cc89394ba993e18aac9a721bdba3a2f57ca0076513f69c8387"
 format = "tar"
 to = "/"
 

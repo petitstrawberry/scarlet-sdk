@@ -177,6 +177,9 @@
             expect /home/alice/data 1000 1000 0640
             expect /opt/tool 1234 1235 0750
             debugfs -R "ea_list /opt/tool" "${first}/rootfs.ext2" 2>/dev/null | grep -q user.scarlet
+            inode() { debugfs -R "stat $1" "${first}/rootfs.ext2" 2>/dev/null | sed -n 's/^Inode: *\([0-9]*\).*/\1/p'; }
+            [ -n "$(inode /opt/tool)" ] && [ "$(inode /opt/tool)" = "$(inode /opt/tool-link)" ] \
+              || { echo "archive hardlink not preserved"; exit 1; }
             touch "$out"
           '';
         scarlet-libc = (mkSystem system).packages.scarlet-native-runtime.tests.libc;
