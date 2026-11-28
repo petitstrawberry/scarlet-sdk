@@ -79,33 +79,29 @@ pub(crate) fn limine_image_hash(
     initramfs_path: &Path,
     dtb_path: Option<&Path>,
     packages: &[PluginRequestPackage],
+    include_paths: bool,
 ) -> Result<String, String> {
     let mut hasher = Sha256::new();
     hasher.update(b"format=limine-uefi\n");
     hasher.update(format!("cmdline={cmdline}\n").as_bytes());
+    let mut hash_payload = |role: &str, path: &Path| -> Result<(), String> {
+        hasher.update(role);
+        hasher.update(b":");
+        if include_paths {
+            hasher.update(format!("{}:", path.display()));
+        }
+        hasher.update(sha256_file(path)?);
+        hasher.update(b"\n");
+        Ok(())
+    };
     if kernel_elf.exists() {
-        hasher.update(
-            format!(
-                "kernel:{}:{}\n",
-                kernel_elf.display(),
-                sha256_file(kernel_elf)?
-            )
-            .as_bytes(),
-        );
+        hash_payload("kernel", kernel_elf)?;
     }
     if initramfs_path.exists() {
-        hasher.update(
-            format!(
-                "initramfs:{}:{}\n",
-                initramfs_path.display(),
-                sha256_file(initramfs_path)?
-            )
-            .as_bytes(),
-        );
+        hash_payload("initramfs", initramfs_path)?;
     }
     if let Some(dtb_path) = dtb_path {
-        hasher
-            .update(format!("dtb:{}:{}\n", dtb_path.display(), sha256_file(dtb_path)?).as_bytes());
+        hash_payload("dtb", dtb_path)?;
     }
     for package in packages {
         let source = Path::new(&package.source);
@@ -115,15 +111,7 @@ pub(crate) fn limine_image_hash(
                 source.display()
             ));
         }
-        hasher.update(
-            format!(
-                "package:{}:{}:{}\n",
-                package.to,
-                source.display(),
-                sha256_file(source)?
-            )
-            .as_bytes(),
-        );
+        hash_payload(&format!("package:{}", package.to), source)?;
     }
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
@@ -199,13 +187,16 @@ pub(crate) fn gpt_image_hash(
     project: &Path,
     images: &BTreeMap<String, ManifestImageSection>,
     section: &ManifestImageSection,
+    include_paths: bool,
 ) -> Result<String, String> {
     let mut hasher = Sha256::new();
     hasher.update(b"format=gpt\n");
     for partition in &section.partitions {
         let source_path = image_output_path(project, images, &partition.source)?;
         hasher.update(format!("source={}\n", partition.source).as_bytes());
-        hasher.update(format!("path={}\n", source_path.display()).as_bytes());
+        if include_paths {
+            hasher.update(format!("path={}\n", source_path.display()).as_bytes());
+        }
         hasher.update(format!("hash={}\n", sha256_file(&source_path)?).as_bytes());
         hasher.update(format!("name={}\n", partition.name).as_bytes());
         hasher.update(format!("type={}\n", partition.type_name).as_bytes());
@@ -221,6 +212,7 @@ pub(crate) fn build_gpt_image_from_partitions(
     partitions: &[ManifestGptPartition],
     output_path: &Path,
     section_name: &str,
+    seed: Option<&str>,
 ) -> Result<(), String> {
     if partitions.is_empty() {
         return Err(format!(
@@ -304,7 +296,7 @@ pub(crate) fn build_gpt_image_from_partitions(
     let mut gpt_disk = gpt::GptConfig::new()
         .writable(true)
         .logical_block_size(gpt::disk::LogicalBlockSize::Lb512)
-        .create_from_device(disk_file, None)
+        .create_from_device(disk_file, seed.map(|seed| image_uuid(seed, "gpt-disk")))
         .map_err(|e| format!("failed to create GPT: {e}"))?;
     for partition in &planned {
         gpt_disk
@@ -318,6 +310,7 @@ pub(crate) fn build_gpt_image_from_partitions(
             )
             .map_err(|e| format!("failed to add GPT partition '{}': {e}", partition.name))?;
     }
+    set_partition_guids(&mut gpt_disk, seed)?;
     let mut disk_file = gpt_disk
         .write()
         .map_err(|e| format!("failed to write GPT: {e}"))?;
@@ -355,6 +348,28 @@ pub(crate) fn build_gpt_image_from_partitions(
         disk_size.div_ceil(1024)
     );
     Ok(())
+}
+
+fn set_partition_guids(
+    disk: &mut gpt::GptDisk<fs::File>,
+    seed: Option<&str>,
+) -> Result<(), String> {
+    if let Some(seed) = seed {
+        let mut partitions = disk.take_partitions();
+        for (id, partition) in &mut partitions {
+            partition.part_guid = image_uuid(seed, &format!("gpt-partition-{id}"));
+        }
+        disk.update_partitions(partitions)
+            .map_err(|e| format!("failed to set GPT partition GUIDs: {e}"))?;
+    }
+    Ok(())
+}
+
+fn image_uuid(seed: &str, purpose: &str) -> uuid::Uuid {
+    let digest = Sha256::digest(format!("{purpose}\0{seed}"));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
 struct PlannedGptPartition {
@@ -398,6 +413,7 @@ pub(crate) fn build_gpt_ext2_from_staging(
     section_name: &str,
     min_size_mib: Option<u64>,
     size_mib: Option<u64>,
+    seed: Option<&str>,
 ) -> Result<(), String> {
     let output_parent = output_path
         .parent()
@@ -426,6 +442,7 @@ pub(crate) fn build_gpt_ext2_from_staging(
             section_name,
             min_size_mib,
             size_mib,
+            seed,
         )?;
 
         let partition_size = file_size(&partition_image)?;
@@ -468,7 +485,7 @@ pub(crate) fn build_gpt_ext2_from_staging(
         let mut gpt_disk = gpt::GptConfig::new()
             .writable(true)
             .logical_block_size(gpt::disk::LogicalBlockSize::Lb512)
-            .create_from_device(disk_file, None)
+            .create_from_device(disk_file, seed.map(|seed| image_uuid(seed, "gpt-disk")))
             .map_err(|e| format!("failed to create GPT: {e}"))?;
         gpt_disk
             .add_partition_at(
@@ -480,6 +497,7 @@ pub(crate) fn build_gpt_ext2_from_staging(
                 0,
             )
             .map_err(|e| format!("failed to add GPT partition: {e}"))?;
+        set_partition_guids(&mut gpt_disk, seed)?;
         let mut disk_file = gpt_disk
             .write()
             .map_err(|e| format!("failed to write GPT: {e}"))?;
@@ -558,18 +576,23 @@ pub(crate) fn build_ext2_from_staging(
     section_name: &str,
     min_size_mib: Option<u64>,
     size_mib: Option<u64>,
+    seed: Option<&str>,
 ) -> Result<(), String> {
-    let source_kb_output = Command::new("du")
-        .args(["-sk", staging_dir.to_str().unwrap_or("")])
-        .output()
-        .map_err(|e| format!("failed to run du: {e}"))?;
-    let source_kb_str = String::from_utf8_lossy(&source_kb_output.stdout);
-    let source_kb: u64 = source_kb_str
-        .split_whitespace()
-        .next()
-        .unwrap_or("0")
-        .parse()
-        .unwrap_or(0);
+    let source_kb = if seed.is_some() {
+        staging_size_kib(staging_dir)?
+    } else {
+        let source_kb_output = Command::new("du")
+            .args(["-sk", staging_dir.to_str().unwrap_or("")])
+            .output()
+            .map_err(|e| format!("failed to run du: {e}"))?;
+        let source_kb_str = String::from_utf8_lossy(&source_kb_output.stdout);
+        source_kb_str
+            .split_whitespace()
+            .next()
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0)
+    };
     let size_kb = ext2_size_kib(source_kb, min_size_mib, size_mib)?;
 
     if let Some(parent) = output_path.parent() {
@@ -590,31 +613,60 @@ pub(crate) fn build_ext2_from_staging(
         return Err("truncate failed".to_string());
     }
 
-    let mke2fs_status = Command::new("mke2fs")
-        .args([
-            "-q",
-            "-F",
-            "-t",
-            "ext2",
-            "-b",
-            "4096",
-            "-i",
-            "2048",
-            "-m",
-            "1",
-            "-L",
-            "SCARLET_ROOT",
-            "-E",
-            "no_copy_xattrs",
-            "-d",
-            staging_dir.to_str().unwrap_or(""),
-            output_path.to_str().unwrap_or(""),
-        ])
-        .status()
-        .map_err(|e| format!("failed to run mke2fs: {e}"))?;
-    if !mke2fs_status.success() {
-        return Err("mke2fs failed".to_string());
+    let mut mke2fs = Command::new("mke2fs");
+    mke2fs.args([
+        "-q",
+        "-F",
+        "-t",
+        "ext2",
+        "-b",
+        "4096",
+        "-i",
+        "2048",
+        "-m",
+        "1",
+        "-L",
+        "SCARLET_ROOT",
+    ]);
+    if let Some(seed) = seed {
+        let uuid = image_uuid(seed, "ext2-filesystem");
+        let hash_seed = image_uuid(seed, "ext2-directory");
+        mke2fs
+            .args(["-U", &uuid.to_string()])
+            .args([
+                "-E",
+                &format!("no_copy_xattrs,root_owner=0:0,hash_seed={hash_seed}"),
+            ])
+            .args(["-d", "-"])
+            .env("E2FSPROGS_FAKE_TIME", IMAGE_EPOCH.to_string())
+            .env("SOURCE_DATE_EPOCH", IMAGE_EPOCH.to_string())
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::piped());
+    } else {
+        mke2fs.args(["-E", "no_copy_xattrs", "-d"]).arg(staging_dir);
     }
+    let mut child = mke2fs
+        .arg(output_path)
+        .spawn()
+        .map_err(|e| format!("failed to run mke2fs: {e}"))?;
+    let tar_result = child.stdin.take().map(|stdin| {
+        let mut archive = tar::Builder::new(stdin);
+        append_staging_tar(&mut archive, staging_dir, staging_dir)?;
+        archive
+            .finish()
+            .map_err(|e| format!("failed to finish filesystem tar stream: {e}"))
+    });
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for mke2fs: {e}"))?;
+    if !status.success() {
+        return Err(if seed.is_some() {
+            "mke2fs failed; artifact composition requires mke2fs with tar input support".into()
+        } else {
+            "mke2fs failed".into()
+        });
+    }
+    tar_result.transpose()?;
 
     eprintln!(
         "cargo-scarlet: wrote {} to {} ({}KB, source={}KB)",
@@ -623,6 +675,64 @@ pub(crate) fn build_ext2_from_staging(
         size_kb,
         source_kb
     );
+    Ok(())
+}
+
+// 1980-01-01 UTC is also representable by FAT filesystems.
+const IMAGE_EPOCH: u64 = 315_532_800;
+
+fn staging_size_kib(dir: &Path) -> Result<u64, String> {
+    let mut size = 4u64;
+    for entry in sorted_dir_entries(dir)? {
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+        let entry_size = if metadata.is_dir() {
+            staging_size_kib(&path)?
+        } else {
+            metadata.len().div_ceil(4096).max(1) * 4
+        };
+        size = size
+            .checked_add(entry_size)
+            .ok_or("staging size overflow")?;
+    }
+    Ok(size)
+}
+
+fn append_staging_tar<W: Write>(
+    archive: &mut tar::Builder<W>,
+    root: &Path,
+    dir: &Path,
+) -> Result<(), String> {
+    for entry in sorted_dir_entries(dir)? {
+        let path = entry.path();
+        let name = path.strip_prefix(root).map_err(|e| e.to_string())?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(unix_mode(&metadata));
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(IMAGE_EPOCH);
+        header.set_size(0);
+        let appended = if metadata.is_dir() {
+            header.set_entry_type(tar::EntryType::Directory);
+            archive.append_data(&mut header, name, std::io::empty())
+        } else if metadata.file_type().is_symlink() {
+            header.set_entry_type(tar::EntryType::Symlink);
+            fs::read_link(&path).and_then(|target| archive.append_link(&mut header, name, target))
+        } else if metadata.is_file() {
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(metadata.len());
+            fs::File::open(&path).and_then(|file| archive.append_data(&mut header, name, file))
+        } else {
+            return Err(format!("unsupported filesystem input: {}", path.display()));
+        };
+        appended.map_err(|e| format!("failed to archive {}: {e}", path.display()))?;
+        if metadata.is_dir() {
+            append_staging_tar(archive, root, &path)?;
+        }
+    }
     Ok(())
 }
 

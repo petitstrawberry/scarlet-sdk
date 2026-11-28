@@ -1,7 +1,7 @@
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
@@ -38,6 +38,8 @@ struct Cli {
     #[arg(long)]
     no_fetch: bool,
     #[arg(skip)]
+    volume_id: Option<u32>,
+    #[arg(skip)]
     packages: Vec<PackageFile>,
 }
 
@@ -56,6 +58,7 @@ struct PluginSection {
     limine_efi: Option<PathBuf>,
     #[serde(default)]
     no_fetch: bool,
+    volume_id: Option<u32>,
     cmdline: Option<String>,
     #[serde(default)]
     dtb: Option<PathBuf>,
@@ -140,7 +143,7 @@ fn main() -> ExitCode {
     {
         println!(
             "{}",
-            serde_json::json!({ "artifact_protocol": 1, "resolved_efi": true, "no_fetch": true })
+            serde_json::json!({ "artifact_protocol": 1, "resolved_efi": true, "no_fetch": true, "reproducible_fat": true })
         );
         return ExitCode::SUCCESS;
     }
@@ -187,6 +190,7 @@ impl PluginRequest {
             cache_dir: None,
             limine_efi: self.section.limine_efi,
             no_fetch: self.section.no_fetch,
+            volume_id: self.section.volume_id,
             packages,
         })
     }
@@ -286,13 +290,13 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
     require_file(&boot_efi)?;
 
     let work_dir = output_parent.join(".limine-work");
-    fs::create_dir_all(&work_dir)
-        .map_err(|error| format!("failed to create {}: {error}", work_dir.display()))?;
-    let config_path = work_dir.join(format!("limine-{}.conf", cli.arch.name()));
+    if cli.volume_id.is_none() {
+        fs::create_dir_all(&work_dir)
+            .map_err(|error| format!("failed to create {}: {error}", work_dir.display()))?;
+    }
+    let config_name = format!("limine-{}.conf", cli.arch.name());
     let cmdline = cli.cmdline.as_deref().or(spec.default_cmdline);
     let limine_config = limine_config(&spec, cmdline, cli.dtb.as_deref());
-    fs::write(&config_path, limine_config)
-        .map_err(|error| format!("failed to write {}: {error}", config_path.display()))?;
 
     let dtb_size = cli.dtb.as_deref().map(file_size).transpose()?.unwrap_or(0);
     let package_bytes = cli
@@ -301,7 +305,7 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
         .map(|package| file_size(&package.source))
         .try_fold(0u64, |total, size| size.map(|size| total + size))?;
     let payload_bytes = file_size(&boot_efi)?
-        + file_size(&config_path)?
+        + limine_config.len() as u64
         + file_size(&cli.kernel)?
         + file_size(&cli.initramfs)?
         + dtb_size
@@ -320,22 +324,55 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
         .map_err(|error| format!("failed to size {}: {error}", cli.output.display()))?;
     drop(image_file);
 
-    create_esp_image(&cli.output, spec.image_label)?;
-    let esp_image = esp_mtools_path(&cli.output)?;
-    let esp_image_str = esp_image.as_str();
+    let mtools_command = |program: &str| {
+        let mut cmd = Command::new(program);
+        if cli.volume_id.is_some() {
+            cmd.env("SOURCE_DATE_EPOCH", "315532800")
+                .env("TZ", "UTC")
+                .env("LC_ALL", "C");
+        }
+        cmd
+    };
+    let run_mtools =
+        |program: &str, args: &[&str]| run_command(mtools_command(program), args, None);
+    let esp_image_str = path_str(&cli.output)?;
+    let copy_generated = |name: &str, contents: &str, destination: &str| {
+        if cli.volume_id.is_some() {
+            run_command(
+                mtools_command("mcopy"),
+                &["-i", esp_image_str, "-", destination],
+                Some(contents.as_bytes()),
+            )
+        } else {
+            let path = work_dir.join(name);
+            fs::write(&path, contents)
+                .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+            run_mtools(
+                "mcopy",
+                &["-i", esp_image_str, path_str(&path)?, destination],
+            )
+        }
+    };
+    let mut format_args = vec!["-i", esp_image_str, "-F", "-v", spec.image_label];
+    let serial = cli.volume_id.map(|id| format!("0x{id:08x}"));
+    if let Some(serial) = serial.as_deref() {
+        format_args.extend(["-N", serial]);
+    }
+    format_args.push("::");
+    run_mtools("mformat", &format_args)?;
 
-    run("mmd", &["-i", esp_image_str, "::/EFI"])?;
-    run("mmd", &["-i", esp_image_str, "::/EFI/BOOT"])?;
-    run("mmd", &["-i", esp_image_str, "::/boot"])?;
+    run_mtools("mmd", &["-i", esp_image_str, "::/EFI"])?;
+    run_mtools("mmd", &["-i", esp_image_str, "::/EFI/BOOT"])?;
+    run_mtools("mmd", &["-i", esp_image_str, "::/boot"])?;
 
     let efi_destination = format!("::/EFI/BOOT/{}", spec.efi_file);
-    run(
+    run_mtools(
         "mcopy",
         &["-i", esp_image_str, path_str(&boot_efi)?, &efi_destination],
     )?;
 
     if let Some(dtb) = &cli.dtb {
-        run(
+        run_mtools(
             "mcopy",
             &[
                 "-i",
@@ -364,24 +401,16 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
         }
     }
     for directory in package_dirs {
-        run("mmd", &["-i", esp_image_str, path_str(&directory)?])?;
+        run_mtools("mmd", &["-i", esp_image_str, path_str(&directory)?])?;
     }
     for package in &cli.packages {
-        run(
+        run_mtools(
             "mcopy",
             &["-i", esp_image_str, path_str(&package.source)?, &package.to],
         )?;
     }
-    run(
-        "mcopy",
-        &[
-            "-i",
-            esp_image_str,
-            path_str(&config_path)?,
-            "::/EFI/BOOT/limine.conf",
-        ],
-    )?;
-    run(
+    copy_generated(&config_name, &limine_config, "::/EFI/BOOT/limine.conf")?;
+    run_mtools(
         "mcopy",
         &[
             "-i",
@@ -392,7 +421,7 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
     )?;
 
     let initramfs_destination = format!("::/boot/{}", spec.initramfs_name);
-    run(
+    run_mtools(
         "mcopy",
         &[
             "-i",
@@ -402,12 +431,10 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
         ],
     )?;
 
-    let startup = work_dir.join("startup.nsh");
-    fs::write(&startup, format!("FS0:\n{}\n", spec.startup_path))
-        .map_err(|error| format!("failed to write {}: {error}", startup.display()))?;
-    run(
-        "mcopy",
-        &["-i", esp_image_str, path_str(&startup)?, "::/startup.nsh"],
+    copy_generated(
+        "startup.nsh",
+        &format!("FS0:\n{}\n", spec.startup_path),
+        "::/startup.nsh",
     )?;
 
     eprintln!(
@@ -419,17 +446,6 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
 }
 
 const MIN_UEFI_IMAGE_SIZE_MB: u64 = 64;
-
-fn create_esp_image(image: &Path, label: &str) -> Result<(), String> {
-    run(
-        "mformat",
-        &["-i", path_str(image)?, "-F", "-v", label, "::"],
-    )
-}
-
-fn esp_mtools_path(image: &Path) -> Result<String, String> {
-    Ok(path_str(image)?.to_string())
-}
 
 fn limine_config(spec: &ArchSpec, cmdline: Option<&str>, dtb: Option<&Path>) -> String {
     let mut config = format!(
@@ -531,16 +547,33 @@ fn require_command(command: &str) -> Result<(), String> {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
+    run_command(Command::new(program), args, None)
+}
+
+fn run_command(mut command: Command, args: &[&str], input: Option<&[u8]>) -> Result<(), String> {
+    let program = command.get_program().to_string_lossy().into_owned();
     eprintln!(
         "cargo-scarlet-plugin-limine: running {} {}",
         program,
         args.join(" ")
     );
-    let status = Command::new(program)
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
         .args(args)
-        .status()
+        .spawn()
         .map_err(|error| format!("failed to run {program}: {error}"))?;
+    let written = input
+        .zip(child.stdin.take())
+        .map(|(bytes, mut stdin)| stdin.write_all(bytes));
+    let status = child
+        .wait()
+        .map_err(|error| format!("failed to wait for {program}: {error}"))?;
     if status.success() {
+        written
+            .transpose()
+            .map_err(|error| format!("failed to write to {program}: {error}"))?;
         Ok(())
     } else {
         Err(format!("{program} failed with status {status}"))

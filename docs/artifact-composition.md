@@ -64,9 +64,8 @@ for a standalone rootfs. For `limine-uefi`, pass explicit `--kernel-elf` and
 image layer. The plugin receives `no_fetch = true` and the EFI loader location;
 it uses the provided loader instead of downloading or cloning Limine. Before
 writing any images, artifact composition checks the plugin's `--capabilities`
-response for artifact protocol 1, `resolved_efi` and `no_fetch` support. An old
-plugin that would ignore the new JSON fields is rejected. Filesystem
-tools such as `mke2fs` and mtools are still supplied by the caller.
+response for artifact protocol 1 and the `resolved_efi`, `no_fetch`, and
+`reproducible_fat` capabilities. The caller supplies the filesystem tools.
 
 App layers accept validated, prebuilt `.app` directories. Source app recipes,
 Cargo layers and script layers are rejected before staging. GPT inputs use
@@ -142,11 +141,22 @@ composition does not change `scarlet.lock` or the supplied input file. Staging,
 image files and image stamps remain writable under the work directory.
 The input file is currently separate from the legacy `scarlet.lock` schema.
 
-These controls govern SDK acquisition and orchestration; they are not a process
-network sandbox. External image tools and plugins must be provided from the
-caller's controlled environment. `newc` output is verified byte-identical across
-fresh work directories. Deterministic ext2, FAT and GPT metadata is separate work;
-this change does not claim reproducible boot disks for all formats.
+Use a process sandbox to enforce network isolation for external tools.
+
+## Image reproducibility
+
+With identical resolved inputs and a fixed generation environment, `compose`
+generates byte-identical `newc`, `ext2`, `gpt-ext2`, `limine-uefi`, and
+`gpt` images across fresh work directories. It streams the ext2 tree in sorted
+order with root ownership and fixed timestamps. Filesystem UUIDs, directory hash
+seeds, GPT GUIDs, and FAT serials derive from the image inputs. Ext2 and FAT use
+1980-01-01 UTC as their generation epoch.
+
+Pin the image tool binaries and their configuration. The ext2 path requires
+`mke2fs` with libarchive and tar input on stdin. The FAT path requires mtools
+with `SOURCE_DATE_EPOCH` support. The flake supplies e2fsprogs 1.47.4 and
+mtools 4.0.49. `compose` regenerates images on every invocation, so the caller's
+current tools always produce the output. Nix can reuse the image derivation.
 
 ## Nix adapter
 
@@ -174,3 +184,5 @@ not build packages, manage the Nix store or implement a kernel derivation.
 
 `nix build .#checks.aarch64-darwin.artifact-image` (use the matching host system)
 exercises read-only store inputs and an independently built userspace artifact.
+`nix build --option sandbox true .#checks.aarch64-darwin.artifact-image-reproducibility`
+compares all five image formats across two independent `lib.mkImage` derivations.

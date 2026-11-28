@@ -200,7 +200,10 @@ The new build path populates the reserved runtime symbol table without changing
 ELF layout; [AArch64 QEMU boot validation](validation/kernel-symbols-qemu.md)
 confirms runtime registration and startup through the artifact composition route.
 
-Separate reference-project kernel/userspace derivations, distribution-wide bundle
-migration and deterministic ext2/FAT/GPT
-metadata remain later migration work. The legacy CLI and its
-Cargo/script behavior remain available while those consumers migrate.
+Artifact composition generates reproducible `newc`, ext2, FAT, and GPT images
+with fixed image tools. The flake checks byte equality across two independent
+image derivations. See the [tool requirements and check](artifact-composition.md#image-reproducibility).
+
+Separate reference-project kernel/userspace derivations and distribution-wide
+bundle migration remain later work. The legacy CLI and its Cargo/script behavior
+remain available during migration.

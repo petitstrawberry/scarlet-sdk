@@ -11,3 +11,48 @@ output = "rootfs.cpio"
 kind = "copy"
 source = "input:hello"
 to = "/etc/hello"
+
+[images.ext2]
+format = "ext2"
+output = "rootfs.ext2"
+size-mib = 16
+
+[[images.ext2.layers]]
+kind = "copy"
+source = "input:hello"
+to = "/etc/hello"
+
+[images.gpt-ext2]
+format = "gpt-ext2"
+output = "rootfs.gpt"
+size-mib = 16
+
+[[images.gpt-ext2.layers]]
+kind = "copy"
+source = "input:hello"
+to = "/etc/hello"
+
+[images.boot]
+format = "limine-uefi"
+output = "boot.fat"
+deps = ["rootfs"]
+
+[[images.boot.layers]]
+kind = "image"
+source = "rootfs"
+to = "/boot/initramfs"
+
+[images.disk]
+format = "gpt"
+output = "disk.img"
+deps = ["boot", "ext2"]
+
+[[images.disk.partitions]]
+name = "EFI"
+type = "efi"
+source = "boot"
+
+[[images.disk.partitions]]
+name = "root"
+type = "linux"
+source = "ext2"

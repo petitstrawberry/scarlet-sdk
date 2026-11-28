@@ -262,13 +262,15 @@ pub(crate) fn compose_images(
                 );
 
                 let existing_section_lock = existing_lock.sections.get(&section_name);
-                if image_output_is_current(
-                    project,
-                    &section_name,
-                    &output_path,
-                    &image_hash,
-                    existing_section_lock,
-                ) {
+                if artifacts.is_none()
+                    && image_output_is_current(
+                        project,
+                        &section_name,
+                        &output_path,
+                        &image_hash,
+                        existing_section_lock,
+                    )
+                {
                     eprintln!(
                         "cargo-scarlet: {} unchanged, skipping image generation",
                         section_name
@@ -283,6 +285,7 @@ pub(crate) fn compose_images(
 
                 eprintln!("cargo-scarlet: generating {} image...", section_name);
 
+                let seed = artifacts.map(|_| format!("{section_name}\0{image_hash}"));
                 match format {
                     "newc" => {
                         build_initramfs_newc_from_staging(&staging_dir, &output_path)?;
@@ -299,6 +302,7 @@ pub(crate) fn compose_images(
                             &section_name,
                             section_cfg.min_size_mib,
                             section_cfg.size_mib,
+                            seed.as_deref(),
                         )?;
                     }
                     "gpt-ext2" => {
@@ -308,6 +312,7 @@ pub(crate) fn compose_images(
                             &section_name,
                             section_cfg.min_size_mib,
                             section_cfg.size_mib,
+                            seed.as_deref(),
                         )?;
                     }
                     _ => unreachable!(),
@@ -326,16 +331,24 @@ pub(crate) fn compose_images(
                 );
             }
             "gpt" => {
-                let gpt_hash = gpt_image_hash(project, &expanded.manifest.images, section_cfg)?;
+                let gpt_hash = gpt_image_hash(
+                    project,
+                    &expanded.manifest.images,
+                    section_cfg,
+                    artifacts.is_none(),
+                )?;
+                let seed = artifacts.map(|_| format!("{section_name}\0{gpt_hash}"));
 
                 let existing_section_lock = existing_lock.sections.get(&section_name);
-                if image_output_is_current(
-                    project,
-                    &section_name,
-                    &output_path,
-                    &gpt_hash,
-                    existing_section_lock,
-                ) {
+                if artifacts.is_none()
+                    && image_output_is_current(
+                        project,
+                        &section_name,
+                        &output_path,
+                        &gpt_hash,
+                        existing_section_lock,
+                    )
+                {
                     eprintln!("cargo-scarlet: {} unchanged, skipping", section_name);
                     new_lock
                         .sections
@@ -350,6 +363,7 @@ pub(crate) fn compose_images(
                     &section_cfg.partitions,
                     &output_path,
                     &section_name,
+                    seed.as_deref(),
                 )?;
 
                 write_image_stamp(project, &section_name, &output_path, &gpt_hash)?;
@@ -387,6 +401,7 @@ pub(crate) fn compose_images(
                     &initramfs_path,
                     dtb_path.as_deref(),
                     &packages,
+                    artifacts.is_none(),
                 )?;
 
                 if let Some(efi) = artifacts.and_then(|v| v.limine_efi.as_deref()) {
@@ -396,13 +411,15 @@ pub(crate) fn compose_images(
                     );
                 }
                 let existing_section_lock = existing_lock.sections.get(&section_name);
-                if image_output_is_current(
-                    project,
-                    &section_name,
-                    &output_path,
-                    &limine_hash,
-                    existing_section_lock,
-                ) {
+                if artifacts.is_none()
+                    && image_output_is_current(
+                        project,
+                        &section_name,
+                        &output_path,
+                        &limine_hash,
+                        existing_section_lock,
+                    )
+                {
                     eprintln!("cargo-scarlet: {} unchanged, skipping", section_name);
                     new_lock
                         .sections
@@ -417,6 +434,11 @@ pub(crate) fn compose_images(
                         .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
                 }
 
+                let volume_id = artifacts.map(|_| {
+                    let digest =
+                        Sha256::digest(format!("{section_name}\0{arch_name}\0{limine_hash}"));
+                    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+                });
                 let request = PluginRequest {
                     project_dir: project.display().to_string(),
                     section_name: &section_name,
@@ -430,6 +452,7 @@ pub(crate) fn compose_images(
                             .and_then(|v| v.limine_efi.as_ref())
                             .map(|p| p.display().to_string()),
                         no_fetch: artifacts.is_some(),
+                        volume_id,
                         cmdline: Some(section_cfg.cmdline.clone()),
                         dtb: dtb_path.as_ref().map(|path| path.display().to_string()),
                         packages,
@@ -497,8 +520,9 @@ fn verify_limine_artifact_plugin() -> Result<(), String> {
         || capabilities["artifact_protocol"] != 1
         || capabilities["resolved_efi"] != true
         || capabilities["no_fetch"] != true
+        || capabilities["reproducible_fat"] != true
     {
-        return Err("Limine artifact composition requires a matching plugin with resolved-EFI/no-fetch support".into());
+        return Err("Limine artifact composition requires a matching plugin with resolved-EFI/no-fetch and reproducible FAT support".into());
     }
     Ok(())
 }

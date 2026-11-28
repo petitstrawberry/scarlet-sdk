@@ -139,8 +139,30 @@
           project = ./nix/tests/project;
           target = "aarch64-unknown-none-elf";
           bindings."input:hello" = (import nixpkgs { inherit system; }).writeText "hello" "Scarlet artifact composition\n";
+          images = [ "rootfs" ];
           imageTools = [ ];
         };
+        artifact-image-reproducibility =
+          let
+            pkgs = import nixpkgs { inherit system; };
+            buildImage = name: import ./nix/image.nix {
+              inherit name pkgs;
+              sdk = (mkSystem system).packages.cargo-scarlet;
+              project = ./nix/tests/project;
+              target = "aarch64-unknown-none-elf";
+              bindings."input:hello" = pkgs.writeText "hello" "Scarlet artifact composition\n";
+              kernel = pkgs.writeText "fixture-kernel" "kernel payload\n";
+              limineEfi = pkgs.writeText "fixture-efi" "EFI payload\n";
+            };
+            first = buildImage "scarlet-image-reproducibility-first";
+            second = buildImage "scarlet-image-reproducibility-second";
+          in
+          pkgs.runCommand "scarlet-image-reproducibility" { } ''
+            for image in rootfs.cpio rootfs.ext2 rootfs.gpt boot.fat disk.img; do
+              cmp "${first}/$image" "${second}/$image"
+            done
+            touch "$out"
+          '';
         scarlet-libc = (mkSystem system).packages.scarlet-native-runtime.tests.libc;
       });
       devShells = forAllSystems (system: {

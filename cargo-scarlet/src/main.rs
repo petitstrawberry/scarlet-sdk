@@ -3856,7 +3856,7 @@ to = "/system/scarlet/bin/video_player"
         fs::create_dir_all(staging.join("etc")).unwrap();
         fs::write(staging.join("etc/issue"), "Scarlet\n").unwrap();
         let output = temp.join("rootfs.ext2");
-        build_ext2_from_staging(&staging, &output, "rootfs", None, Some(65)).unwrap();
+        build_ext2_from_staging(&staging, &output, "rootfs", None, Some(65), None).unwrap();
         let mut file = fs::File::open(&output).unwrap();
         assert_eq!(file.metadata().unwrap().len(), 65 * 1024 * 1024);
         file.seek(SeekFrom::Start(1024)).unwrap();
@@ -3885,7 +3885,7 @@ to = "/system/scarlet/bin/video_player"
         fs::write(staging.join("etc/issue"), "Scarlet\n").unwrap();
         let output = temp.join("rootfs.img");
 
-        build_gpt_ext2_from_staging(&staging, &output, "rootfs", Some(128), None).unwrap();
+        build_gpt_ext2_from_staging(&staging, &output, "rootfs", Some(128), None, None).unwrap();
 
         let disk = gpt::GptConfig::new().open(&output).unwrap();
         let partition = disk.partitions().get(&1).expect("missing partition 1");
@@ -3948,7 +3948,8 @@ to = "/system/scarlet/bin/video_player"
         ];
         let output = images_dir.join("disk.img");
 
-        build_gpt_image_from_partitions(&temp, &images, &partitions, &output, "disk").unwrap();
+        build_gpt_image_from_partitions(&temp, &images, &partitions, &output, "disk", None)
+            .unwrap();
 
         let disk = gpt::GptConfig::new().open(&output).unwrap();
         let boot = disk.partitions().get(&1).expect("missing boot partition");
@@ -4230,7 +4231,7 @@ to = "/"
             source: overlay.display().to_string(),
             to: "/boot/apple-avd.dtbo".to_string(),
         };
-        let first = limine_image_hash("", &kernel, &initramfs, None, &[package]).unwrap();
+        let first = limine_image_hash("", &kernel, &initramfs, None, &[package], true).unwrap();
         fs::write(&overlay, b"changed overlay").unwrap();
         let changed_contents = limine_image_hash(
             "",
@@ -4241,6 +4242,7 @@ to = "/"
                 source: overlay.display().to_string(),
                 to: "/boot/apple-avd.dtbo".to_string(),
             }],
+            true,
         )
         .unwrap();
         assert_ne!(first, changed_contents);
@@ -4254,6 +4256,7 @@ to = "/"
                 source: overlay.display().to_string(),
                 to: "/boot/avd.dtbo".to_string(),
             }],
+            true,
         )
         .unwrap();
         assert_ne!(changed_contents, changed_destination);
@@ -4269,6 +4272,7 @@ to = "/"
                 source: copied_overlay.display().to_string(),
                 to: "/boot/avd.dtbo".to_string(),
             }],
+            true,
         )
         .unwrap();
         assert_ne!(changed_destination, changed_source);

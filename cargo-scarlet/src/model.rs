@@ -339,6 +339,8 @@ pub(crate) struct PluginRequestSection {
     pub(crate) limine_efi: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub(crate) no_fetch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) volume_id: Option<u32>,
     pub(crate) cmdline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dtb: Option<String>,
