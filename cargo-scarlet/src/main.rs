@@ -1933,7 +1933,12 @@ fn sorted_dir_entries(path: &Path) -> Result<Vec<fs::DirEntry>, String> {
     Ok(entries)
 }
 
-fn write_newc_tree(output: &mut fs::File, root: &Path, path: &Path) -> Result<(), String> {
+fn write_newc_tree(
+    output: &mut fs::File,
+    root: &Path,
+    path: &Path,
+    mtime: u32,
+) -> Result<(), String> {
     for entry in sorted_dir_entries(path)? {
         let entry_path = entry.path();
         let relative = entry_path
@@ -1946,8 +1951,8 @@ fn write_newc_tree(output: &mut fs::File, root: &Path, path: &Path) -> Result<()
             .map_err(|error| format!("failed to stat {}: {error}", entry_path.display()))?;
 
         if metadata.is_dir() {
-            write_newc_entry(output, name, 0o040000 | unix_mode(&metadata), &[])?;
-            write_newc_tree(output, root, &entry_path)?;
+            write_newc_entry(output, name, 0o040000 | unix_mode(&metadata), &[], mtime)?;
+            write_newc_tree(output, root, &entry_path, mtime)?;
         } else if metadata.file_type().is_symlink() {
             let target = fs::read_link(&entry_path).map_err(|error| {
                 format!("failed to read symlink {}: {error}", entry_path.display())
@@ -1960,6 +1965,7 @@ fn write_newc_tree(output: &mut fs::File, root: &Path, path: &Path) -> Result<()
                 name,
                 0o120000 | unix_mode(&metadata),
                 target.as_bytes(),
+                mtime,
             )?;
         } else if metadata.is_file() {
             let mut contents = Vec::new();
@@ -1967,7 +1973,13 @@ fn write_newc_tree(output: &mut fs::File, root: &Path, path: &Path) -> Result<()
                 .map_err(|error| format!("failed to open {}: {error}", entry_path.display()))?
                 .read_to_end(&mut contents)
                 .map_err(|error| format!("failed to read {}: {error}", entry_path.display()))?;
-            write_newc_entry(output, name, 0o100000 | unix_mode(&metadata), &contents)?;
+            write_newc_entry(
+                output,
+                name,
+                0o100000 | unix_mode(&metadata),
+                &contents,
+                mtime,
+            )?;
         }
     }
     Ok(())
@@ -1978,6 +1990,7 @@ fn write_newc_entry(
     name: &str,
     mode: u32,
     contents: &[u8],
+    mtime: u32,
 ) -> Result<(), String> {
     let name_size = name.len() + 1;
     let file_size = contents.len();
@@ -1988,7 +2001,7 @@ fn write_newc_entry(
         uid = 0,
         gid = 0,
         nlink = 1,
-        mtime = 0,
+        mtime = mtime,
         file_size = file_size,
         dev_major = 0,
         dev_minor = 0,
@@ -3853,7 +3866,7 @@ to = "/system/scarlet/bin/video_player"
         std::os::unix::fs::symlink("busybox", staging.join("bin/sh")).unwrap();
         let output = temp.join("initramfs.cpio");
 
-        build_initramfs_newc_from_staging(&staging, &output).unwrap();
+        build_initramfs_newc_from_staging(&staging, &output, 0).unwrap();
         let archive = fs::read(&output).unwrap();
         let name = b"bin/sh\0";
         let name_pos = archive
@@ -4001,7 +4014,7 @@ to = "/system/scarlet/bin/video_player"
                         ("security.capability".to_string(), capability.clone()),
                         ("user.scarlet".to_string(), vec![0, 0xff, 7]),
                     ]),
-                    host_owner: false,
+                    inferred: false,
                 },
             )
             .unwrap();
@@ -5372,7 +5385,7 @@ to = "/system"
             )
             .unwrap();
         let mut host = NodeMetadata::directory(501, 20, 0o755);
-        host.host_owner = true;
+        host.inferred = true;
         metadata
             .set_entry(PathBuf::from("usr/share"), host)
             .unwrap();
@@ -5389,6 +5402,59 @@ to = "/system"
         assert_eq!((other.uid, other.gid, other.mode), (7, 7, 0o040750));
         let host = metadata.get(Path::new("usr/share")).unwrap();
         assert_eq!((host.uid, host.gid, host.mode), (0, 0, 0o040755));
+    }
+
+    #[test]
+    fn composition_epoch_honours_source_date_epoch_within_fat_range() {
+        use std::ffi::OsStr;
+        assert_eq!(composition_epoch(None).unwrap(), DEFAULT_IMAGE_EPOCH);
+        assert_eq!(
+            composition_epoch(Some(OsStr::new(""))).unwrap(),
+            DEFAULT_IMAGE_EPOCH
+        );
+        assert_eq!(
+            composition_epoch(Some(OsStr::new("1700000000"))).unwrap(),
+            1_700_000_000
+        );
+        for invalid in ["0", "315532799", "4354819200", "+1700000000", "1.5", "soon"] {
+            assert!(
+                composition_epoch(Some(OsStr::new(invalid))).is_err(),
+                "{invalid}"
+            );
+        }
+        let hash = "sha256:00".to_string();
+        assert_eq!(hash_with_epoch(hash.clone(), None), hash);
+        assert_ne!(
+            hash_with_epoch(hash.clone(), Some(DEFAULT_IMAGE_EPOCH)),
+            hash_with_epoch(hash, Some(1_700_000_000))
+        );
+    }
+
+    #[test]
+    fn inferred_metadata_takes_the_epoch_but_declared_values_stay() {
+        let mut metadata = CompositionMetadata::default();
+        let mut declared = NodeMetadata::directory(1234, 1235, 0o750);
+        declared.mode = 0o100750;
+        metadata
+            .set_entry(PathBuf::from("opt/tool"), declared)
+            .unwrap();
+        metadata.ensure_parent_directories(Path::new("opt/tool"));
+        let mut host = NodeMetadata::directory(501, 20, 0o755);
+        host.mtime_sec = 1_234_567;
+        host.inferred = true;
+        metadata.set_entry(PathBuf::from("etc"), host).unwrap();
+        metadata.normalize_inferred_entries(1_700_000_000);
+
+        let tool = metadata.get(Path::new("opt/tool")).unwrap();
+        assert_eq!((tool.uid, tool.mtime_sec), (1234, 0));
+        for implied in ["opt", "etc"] {
+            let node = metadata.get(Path::new(implied)).unwrap();
+            assert_eq!(
+                (node.uid, node.gid, node.mtime_sec),
+                (0, 0, 1_700_000_000),
+                "{implied}"
+            );
+        }
     }
 
     #[test]
@@ -5425,7 +5491,7 @@ to = "/system"
             mtime_sec: 0,
             mtime_nsec: 0,
             xattrs: BTreeMap::from([("security.capability".to_string(), vec![1, 2, 3])]),
-            host_owner: false,
+            inferred: false,
         };
         metadata
             .set_entry(PathBuf::from("imported/generated"), old)

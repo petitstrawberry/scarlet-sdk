@@ -148,13 +148,19 @@ Use a process sandbox to enforce network isolation for external tools.
 With identical resolved inputs and a fixed generation environment, `compose`
 generates byte-identical `newc`, `ext2`, `gpt-ext2`, `limine-uefi`, and
 `gpt` images across fresh work directories. It streams the ext2 tree in sorted
-order with fixed timestamps and preserved hardlinks. Files are root-owned
-except below configured image account homes, which belong to that account.
-Ownership and mtimes that local copy layers read from the builder's filesystem
-are replaced by root and the generation epoch. Owners, modes, mtimes and xattrs
-declared by archive layers are inputs and are applied to the sealed filesystem.
-Filesystem UUIDs, directory hash seeds, GPT GUIDs, and FAT serials derive from
-the image inputs. Ext2 and FAT use 1980-01-01 UTC as their generation epoch.
+order with preserved hardlinks. Files are root-owned except below configured
+image account homes, which belong to that account. Owners, modes, mtimes and
+xattrs declared by archive layers are inputs and are applied to the sealed
+filesystem. Filesystem UUIDs, directory hash seeds, GPT GUIDs, and FAT serials
+derive from the image inputs.
+
+Every other timestamp uses one generation epoch: `newc` entries, ext2 files and
+filesystem records, FAT entries, implied parent directories, and the mtimes and
+owners that local copy layers read from the builder's filesystem (which become
+root). The epoch is `SOURCE_DATE_EPOCH` when set and 1980-01-01 UTC otherwise.
+It must lie within 1980-01-01..2107-12-31 UTC, the range FAT can store, and it
+is part of each image's identity. Legacy `cargo scarlet image` output is not
+affected.
 
 Pin the image tool binaries and their configuration. The ext2 path requires
 `mke2fs` with libarchive and tar input on stdin. The FAT path requires mtools
@@ -183,10 +189,13 @@ scarlet-sdk.lib.mkImage {
 The adapter runs `resolve --no-fetch` followed by `compose --frozen`, preserves
 manifest output paths below `$out`, and removes derivation-local staging/cache
 state and image stamps (which contain temporary paths) before publishing. Optional `inputs`, `images` and `imageTools` arguments
-support external bindings, selected images and pinned filesystem tools. It does
+support external bindings, selected images and pinned filesystem tools.
+`sourceDateEpoch` sets the generation epoch; Nixpkgs already defaults
+`SOURCE_DATE_EPOCH` to 1980-01-01 UTC. It does
 not build packages, manage the Nix store or implement a kernel derivation.
 
 `nix build .#checks.aarch64-darwin.artifact-image` (use the matching host system)
 exercises read-only store inputs and an independently built userspace artifact.
 `nix build --option sandbox true .#checks.aarch64-darwin.artifact-image-reproducibility`
-compares all five image formats across two independent `lib.mkImage` derivations.
+compares all five image formats across two independent `lib.mkImage` derivations
+and checks that a different `sourceDateEpoch` reaches ext2, FAT and `newc`.

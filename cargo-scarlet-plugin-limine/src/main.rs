@@ -39,6 +39,9 @@ struct Cli {
     no_fetch: bool,
     #[arg(skip)]
     volume_id: Option<u32>,
+    /// FAT timestamps of a reproducible image; defaults to 1980-01-01 UTC.
+    #[arg(skip)]
+    source_date_epoch: Option<u64>,
     #[arg(skip)]
     packages: Vec<PackageFile>,
 }
@@ -59,6 +62,7 @@ struct PluginSection {
     #[serde(default)]
     no_fetch: bool,
     volume_id: Option<u32>,
+    source_date_epoch: Option<u64>,
     cmdline: Option<String>,
     #[serde(default)]
     dtb: Option<PathBuf>,
@@ -143,7 +147,7 @@ fn main() -> ExitCode {
     {
         println!(
             "{}",
-            serde_json::json!({ "artifact_protocol": 1, "resolved_efi": true, "no_fetch": true, "reproducible_fat": true })
+            serde_json::json!({ "artifact_protocol": 1, "resolved_efi": true, "no_fetch": true, "reproducible_fat": true, "source_date_epoch": true })
         );
         return ExitCode::SUCCESS;
     }
@@ -191,6 +195,7 @@ impl PluginRequest {
             limine_efi: self.section.limine_efi,
             no_fetch: self.section.no_fetch,
             volume_id: self.section.volume_id,
+            source_date_epoch: self.section.source_date_epoch,
             packages,
         })
     }
@@ -327,9 +332,12 @@ fn build_limine_image(cli: &Cli) -> Result<(), String> {
     let mtools_command = |program: &str| {
         let mut cmd = Command::new(program);
         if cli.volume_id.is_some() {
-            cmd.env("SOURCE_DATE_EPOCH", "315532800")
-                .env("TZ", "UTC")
-                .env("LC_ALL", "C");
+            cmd.env(
+                "SOURCE_DATE_EPOCH",
+                cli.source_date_epoch.unwrap_or(315_532_800).to_string(),
+            )
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C");
         }
         cmd
     };

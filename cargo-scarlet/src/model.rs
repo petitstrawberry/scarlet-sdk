@@ -345,6 +345,9 @@ pub(crate) struct PluginRequestSection {
     pub(crate) no_fetch: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) volume_id: Option<u32>,
+    /// FAT timestamps for reproducible images.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_date_epoch: Option<u64>,
     pub(crate) cmdline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dtb: Option<String>,

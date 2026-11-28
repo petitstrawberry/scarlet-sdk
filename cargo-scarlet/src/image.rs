@@ -91,6 +91,10 @@ pub(crate) fn compose_images(
         selected,
         artifacts,
     } = options;
+    // One generation epoch per composition; legacy images keep their behaviour.
+    let epoch = artifacts
+        .map(|_| composition_epoch(std::env::var_os("SOURCE_DATE_EPOCH").as_deref()))
+        .transpose()?;
     if let Some(inputs) = artifacts {
         inputs.validate(expanded, project, &kernel_elf)?;
         if expanded
@@ -285,8 +289,8 @@ pub(crate) fn compose_images(
                 // image accounts own their home trees. Reconcile recorded layer
                 // metadata so debugfs does not undo what the guest stream wrote.
                 let mut image_metadata = metadata.clone();
-                if artifacts.is_some() {
-                    image_metadata.normalize_host_entries(IMAGE_EPOCH);
+                if let Some(epoch) = epoch {
+                    image_metadata.normalize_inferred_entries(epoch);
                 }
                 if let Some(users) = &accounts {
                     users.apply_ownership(&mut image_metadata);
@@ -294,7 +298,7 @@ pub(crate) fn compose_images(
                 let staging_hash = if let Some(users) = &accounts {
                     let mut hash = Sha256::new();
                     hash.update(b"scarlet-image-users-v2");
-                    let mtime = if artifacts.is_some() { IMAGE_EPOCH } else { 0 };
+                    let mtime = epoch.unwrap_or(0);
                     write_guest_tree(&staging_dir, Some(users), mtime, &mut hash)
                         .map_err(|e| format!("hash guest tree: {e}"))?;
                     format!("sha256:{:x}", hash.finalize())
@@ -304,12 +308,15 @@ pub(crate) fn compose_images(
                     sha256_dir(&staging_dir)?
                 };
                 let metadata_hash = image_metadata.digest();
-                let image_hash = image_content_hash(
-                    format,
-                    &staging_hash,
-                    &metadata_hash,
-                    section_cfg.min_size_mib,
-                    section_cfg.size_mib,
+                let image_hash = hash_with_epoch(
+                    image_content_hash(
+                        format,
+                        &staging_hash,
+                        &metadata_hash,
+                        section_cfg.min_size_mib,
+                        section_cfg.size_mib,
+                    ),
+                    epoch,
                 );
                 metadata_by_section.insert(section_name.clone(), metadata.clone());
 
@@ -357,11 +364,17 @@ pub(crate) fn compose_images(
                     accounts: accounts.as_ref(),
                     min_size_mib: section_cfg.min_size_mib,
                     size_mib: section_cfg.size_mib,
-                    seed: seed.as_deref(),
+                    reproducible: seed
+                        .as_deref()
+                        .zip(epoch)
+                        .map(|(seed, epoch)| Reproducible { seed, epoch }),
                 };
                 match format {
                     "newc" => {
-                        build_initramfs_newc_from_staging(&staging_dir, &output_path)?;
+                        // newc stores 32-bit mtimes; the epoch range check keeps it in bounds.
+                        let mtime = u32::try_from(epoch.unwrap_or(0))
+                            .map_err(|_| "newc cannot store the generation epoch")?;
+                        build_initramfs_newc_from_staging(&staging_dir, &output_path, mtime)?;
                         eprintln!(
                             "cargo-scarlet: wrote {} to {}",
                             section_name,
@@ -484,6 +497,7 @@ pub(crate) fn compose_images(
                         Sha256::digest(format!("{limine_hash}\n{}", sha256_file(efi)?))
                     );
                 }
+                limine_hash = hash_with_epoch(limine_hash, epoch);
                 let existing_section_lock = existing_lock.sections.get(&section_name);
                 if artifacts.is_none()
                     && image_output_is_current(
@@ -527,6 +541,7 @@ pub(crate) fn compose_images(
                             .map(|p| p.display().to_string()),
                         no_fetch: artifacts.is_some(),
                         volume_id,
+                        source_date_epoch: epoch,
                         cmdline: Some(section_cfg.cmdline.clone()),
                         dtb: dtb_path.as_ref().map(|path| path.display().to_string()),
                         packages,
@@ -595,8 +610,9 @@ fn verify_limine_artifact_plugin() -> Result<(), String> {
         || capabilities["resolved_efi"] != true
         || capabilities["no_fetch"] != true
         || capabilities["reproducible_fat"] != true
+        || capabilities["source_date_epoch"] != true
     {
-        return Err("Limine artifact composition requires a matching plugin with resolved-EFI/no-fetch and reproducible FAT support".into());
+        return Err("Limine artifact composition requires a matching plugin with resolved-EFI/no-fetch, reproducible FAT and SOURCE_DATE_EPOCH support".into());
     }
     Ok(())
 }

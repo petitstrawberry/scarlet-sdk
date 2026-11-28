@@ -143,8 +143,8 @@ impl Accounts {
     pub(super) fn apply_ownership(&self, metadata: &mut super::metadata::CompositionMetadata) {
         metadata.for_each_mut(|path, node| {
             // The account stream writes the guest tree without host identities;
-            // keep host-captured copy layers root-owned in the same way.
-            if node.host_owner {
+            // keep inferred owners (copy layers, implied parents) root in the same way.
+            if node.inferred {
                 node.uid = 0;
                 node.gid = 0;
             }

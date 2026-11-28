@@ -19,9 +19,10 @@ pub(crate) struct NodeMetadata {
     pub(crate) mtime_sec: i64,
     pub(crate) mtime_nsec: u32,
     pub(crate) xattrs: BTreeMap<String, Vec<u8>>,
-    /// UID/GID were read from the builder's filesystem rather than declared by
-    /// a layer, so they describe the host account and not a guest identity.
-    pub(crate) host_owner: bool,
+    /// Not declared by a layer: read from the builder's filesystem, or
+    /// synthesized for a parent directory. Its owner and mtime describe the
+    /// host or nothing at all, never a guest identity.
+    pub(crate) inferred: bool,
 }
 
 impl NodeMetadata {
@@ -33,7 +34,15 @@ impl NodeMetadata {
             mtime_sec: 0,
             mtime_nsec: 0,
             xattrs: BTreeMap::new(),
-            host_owner: false,
+            inferred: false,
+        }
+    }
+
+    /// Root-owned 0755 directory implied by a deeper layer destination.
+    fn implied_directory() -> Self {
+        Self {
+            inferred: true,
+            ..Self::directory(0, 0, 0o755)
         }
     }
 
@@ -61,11 +70,11 @@ impl CompositionMetadata {
         }
     }
 
-    /// Reproducible composition: ownership and mtimes read from the builder's
-    /// filesystem become root and the image epoch. Layer-declared values stay.
-    pub(crate) fn normalize_host_entries(&mut self, epoch: u64) {
+    /// Reproducible composition: inferred owners and mtimes become root and the
+    /// image epoch, matching the guest tree stream. Layer-declared values stay.
+    pub(crate) fn normalize_inferred_entries(&mut self, epoch: u64) {
         let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
-        for metadata in self.entries.values_mut().filter(|node| node.host_owner) {
+        for metadata in self.entries.values_mut().filter(|node| node.inferred) {
             metadata.uid = 0;
             metadata.gid = 0;
             metadata.mtime_sec = epoch;
@@ -106,7 +115,7 @@ impl CompositionMetadata {
         for parent in parents {
             self.entries
                 .entry(parent.to_path_buf())
-                .or_insert_with(|| NodeMetadata::directory(0, 0, 0o755));
+                .or_insert_with(NodeMetadata::implied_directory);
         }
     }
 
@@ -435,7 +444,7 @@ fn node_from_host(metadata: &fs::Metadata) -> NodeMetadata {
             mtime_sec: metadata.mtime(),
             mtime_nsec: metadata.mtime_nsec().try_into().unwrap_or(0),
             xattrs: BTreeMap::new(),
-            host_owner: true,
+            inferred: true,
         }
     }
     #[cfg(not(unix))]
@@ -454,7 +463,7 @@ fn node_from_host(metadata: &fs::Metadata) -> NodeMetadata {
             mtime_sec: 0,
             mtime_nsec: 0,
             xattrs: BTreeMap::new(),
-            host_owner: true,
+            inferred: true,
         }
     }
 }

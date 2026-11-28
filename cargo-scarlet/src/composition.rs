@@ -410,6 +410,15 @@ pub(crate) fn gpt_partition_type(type_name: &str) -> Result<gpt::partition_types
     }
 }
 
+/// Inputs that make artifact composition byte-reproducible.
+#[derive(Clone, Copy)]
+pub(crate) struct Reproducible<'a> {
+    /// Derives filesystem UUIDs, hash seeds and partition GUIDs.
+    pub(crate) seed: &'a str,
+    /// Timestamp of every file and filesystem record not declared by a layer.
+    pub(crate) epoch: u64,
+}
+
 /// How one ext2 filesystem is sized, populated and sealed.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Ext2Options<'a> {
@@ -418,8 +427,8 @@ pub(crate) struct Ext2Options<'a> {
     pub(crate) accounts: Option<&'a users::Accounts>,
     pub(crate) min_size_mib: Option<u64>,
     pub(crate) size_mib: Option<u64>,
-    /// Reproducible composition seed; `None` keeps the legacy host-tree copy.
-    pub(crate) seed: Option<&'a str>,
+    /// Reproducible composition; `None` keeps the legacy host-tree copy.
+    pub(crate) reproducible: Option<Reproducible<'a>>,
 }
 
 pub(crate) fn build_gpt_ext2_from_staging(
@@ -493,7 +502,9 @@ pub(crate) fn build_gpt_ext2_from_staging(
             .logical_block_size(gpt::disk::LogicalBlockSize::Lb512)
             .create_from_device(
                 disk_file,
-                options.seed.map(|seed| image_uuid(seed, "gpt-disk")),
+                options
+                    .reproducible
+                    .map(|reproducible| image_uuid(reproducible.seed, "gpt-disk")),
             )
             .map_err(|e| format!("failed to create GPT: {e}"))?;
         gpt_disk
@@ -506,7 +517,7 @@ pub(crate) fn build_gpt_ext2_from_staging(
                 0,
             )
             .map_err(|e| format!("failed to add GPT partition: {e}"))?;
-        set_partition_guids(&mut gpt_disk, options.seed)?;
+        set_partition_guids(&mut gpt_disk, options.reproducible.map(|r| r.seed))?;
         let mut disk_file = gpt_disk
             .write()
             .map_err(|e| format!("failed to write GPT: {e}"))?;
@@ -590,11 +601,11 @@ pub(crate) fn build_ext2_from_staging(
         accounts,
         min_size_mib,
         size_mib,
-        seed,
+        reproducible,
     } = options;
     let empty = CompositionMetadata::default();
     let metadata = metadata.unwrap_or(&empty);
-    let source_kb = if seed.is_some() {
+    let source_kb = if reproducible.is_some() {
         staging_size_kib(staging_dir)?
     } else {
         let source_kb_output = Command::new("du")
@@ -649,7 +660,7 @@ pub(crate) fn build_ext2_from_staging(
     ]);
     // Reproducible composition and image accounts stream a guest tree that
     // does not carry host owners; legacy images copy the staging directory.
-    let streamed_mtime = if let Some(seed) = seed {
+    let streamed_mtime = if let Some(Reproducible { seed, epoch }) = reproducible {
         let uuid = image_uuid(seed, "ext2-filesystem");
         let hash_seed = image_uuid(seed, "ext2-directory");
         mke2fs
@@ -658,10 +669,10 @@ pub(crate) fn build_ext2_from_staging(
                 "-E",
                 &format!("no_copy_xattrs,root_owner=0:0,hash_seed={hash_seed}"),
             ])
-            .env("E2FSPROGS_FAKE_TIME", IMAGE_EPOCH.to_string())
-            .env("SOURCE_DATE_EPOCH", IMAGE_EPOCH.to_string())
+            .env("E2FSPROGS_FAKE_TIME", epoch.to_string())
+            .env("SOURCE_DATE_EPOCH", epoch.to_string())
             .env("LC_ALL", "C");
-        Some(IMAGE_EPOCH)
+        Some(epoch)
     } else if accounts.is_some() {
         mke2fs.args(["-E", "no_copy_xattrs"]);
         Some(0)
@@ -694,7 +705,7 @@ pub(crate) fn build_ext2_from_staging(
         });
     }
     tar_result.transpose()?;
-    apply_ext2_metadata(output_path, metadata, seed.map(|_| IMAGE_EPOCH))?;
+    apply_ext2_metadata(output_path, metadata, reproducible.map(|r| r.epoch))?;
 
     eprintln!(
         "cargo-scarlet: wrote {} to {} ({}KB, source={}KB)",
@@ -706,8 +717,42 @@ pub(crate) fn build_ext2_from_staging(
     Ok(())
 }
 
-// 1980-01-01 UTC is also representable by FAT filesystems.
-pub(crate) const IMAGE_EPOCH: u64 = 315_532_800;
+/// Default generation epoch, 1980-01-01 UTC: the earliest FAT timestamp.
+pub(crate) const DEFAULT_IMAGE_EPOCH: u64 = 315_532_800;
+/// Latest second FAT can store, 2107-12-31 23:59:59 UTC.
+const LATEST_IMAGE_EPOCH: u64 = 4_354_819_199;
+
+/// Artifact composition honours the reproducible-builds `SOURCE_DATE_EPOCH`
+/// convention, falling back to 1980-01-01 UTC. Every format stores the value,
+/// so it must fit FAT's 1980-2107 range.
+pub(crate) fn composition_epoch(value: Option<&std::ffi::OsStr>) -> Result<u64, String> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(DEFAULT_IMAGE_EPOCH);
+    };
+    let text = value.to_str().unwrap_or_default();
+    let epoch = text
+        .parse::<u64>()
+        .ok()
+        .filter(|_| text.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| format!("SOURCE_DATE_EPOCH must be decimal seconds, got {value:?}"))?;
+    if !(DEFAULT_IMAGE_EPOCH..=LATEST_IMAGE_EPOCH).contains(&epoch) {
+        return Err(format!(
+            "SOURCE_DATE_EPOCH {epoch} is outside 1980-01-01..2107-12-31 UTC, which FAT images require"
+        ));
+    }
+    Ok(epoch)
+}
+
+/// Bind an image hash to the generation epoch of artifact composition.
+pub(crate) fn hash_with_epoch(hash: String, epoch: Option<u64>) -> String {
+    match epoch {
+        Some(epoch) => format!(
+            "sha256:{:x}",
+            Sha256::digest(format!("{hash}\nepoch={epoch}\n"))
+        ),
+        None => hash,
+    }
+}
 
 fn staging_size_kib(dir: &Path) -> Result<u64, String> {
     let mut size = 4u64;
@@ -1123,7 +1168,7 @@ pub(crate) fn archive_node_metadata<R: Read>(
         mtime_sec,
         mtime_nsec,
         xattrs,
-        host_owner: false,
+        inferred: false,
     })
 }
 
@@ -1666,6 +1711,7 @@ pub(crate) fn copy_path_or_dir(source: &Path, dest: &Path) -> Result<(), String>
 pub(crate) fn build_initramfs_newc_from_staging(
     staging_dir: &Path,
     output_path: &Path,
+    mtime: u32,
 ) -> Result<(), String> {
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)
@@ -1675,7 +1721,7 @@ pub(crate) fn build_initramfs_newc_from_staging(
     let mut output_file = fs::File::create(output_path)
         .map_err(|e| format!("failed to create {}: {e}", output_path.display()))?;
 
-    write_newc_tree(&mut output_file, staging_dir, staging_dir)?;
+    write_newc_tree(&mut output_file, staging_dir, staging_dir, mtime)?;
     write_newc_trailer(&mut output_file)?;
 
     Ok(())

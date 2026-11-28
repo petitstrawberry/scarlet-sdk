@@ -11,6 +11,9 @@
   limineEfi ? null,
   images ? [ ],
   imageTools ? [ pkgs.e2fsprogs pkgs.mtools ],
+  # Generation epoch of every timestamp not declared by a layer. Nixpkgs builds
+  # default SOURCE_DATE_EPOCH to 1980-01-01 UTC, which matches the SDK default.
+  sourceDateEpoch ? null,
 }:
 let
   inherit (pkgs) lib;
@@ -25,7 +28,8 @@ let
     ++ lib.concatLists (lib.mapAttrsToList (identity: path: [ "--bind" "${identity}=${path}" ]) bindings)
   );
 in
-pkgs.runCommand name { nativeBuildInputs = [ sdk ] ++ imageTools; } ''
+pkgs.runCommand name ({ nativeBuildInputs = [ sdk ] ++ imageTools; }
+  // lib.optionalAttrs (sourceDateEpoch != null) { SOURCE_DATE_EPOCH = toString sourceDateEpoch; }) ''
   work="$TMPDIR/scarlet-work"
   resolved="$TMPDIR/scarlet-inputs.json"
   cargo-scarlet resolve ${common} ${resolveArgs} --work-dir "$work" --output "$resolved"

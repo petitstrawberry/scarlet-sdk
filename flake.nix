@@ -145,8 +145,8 @@
         artifact-image-reproducibility =
           let
             pkgs = import nixpkgs { inherit system; };
-            buildImage = name: import ./nix/image.nix {
-              inherit name pkgs;
+            buildImage = name: sourceDateEpoch: import ./nix/image.nix {
+              inherit name pkgs sourceDateEpoch;
               sdk = (mkSystem system).packages.cargo-scarlet;
               project = ./nix/tests/project;
               target = "aarch64-unknown-none-elf";
@@ -155,8 +155,9 @@
               kernel = pkgs.writeText "fixture-kernel" "kernel payload\n";
               limineEfi = pkgs.writeText "fixture-efi" "EFI payload\n";
             };
-            first = buildImage "scarlet-image-reproducibility-first";
-            second = buildImage "scarlet-image-reproducibility-second";
+            first = buildImage "scarlet-image-reproducibility-first" null;
+            second = buildImage "scarlet-image-reproducibility-second" null;
+            dated = buildImage "scarlet-image-reproducibility-dated" 1700000000;
           in
           pkgs.runCommand "scarlet-image-reproducibility" { nativeBuildInputs = [ pkgs.e2fsprogs ]; } ''
             for image in rootfs.cpio rootfs.ext2 rootfs.gpt boot.fat disk.img; do
@@ -177,6 +178,16 @@
             expect /home/alice/data 1000 1000 0640
             expect /opt/tool 1234 1235 0750
             debugfs -R "ea_list /opt/tool" "${first}/rootfs.ext2" 2>/dev/null | grep -q user.scarlet
+            # Undeclared timestamps follow SOURCE_DATE_EPOCH; archive mtimes stay.
+            mtime() { debugfs -R "stat $2" "$1/rootfs.ext2" 2>/dev/null | sed -n 's/^ *mtime: 0x\([0-9a-f]*\).*/\1/p'; }
+            for check in "${first} /etc/hello 12cea600" "${first} /opt 12cea600" \
+                "${first} /opt/tool 00000000" "${dated} /etc/hello 6553f100" \
+                "${dated} /opt 6553f100" "${dated} /home/alice 6553f100"; do
+              set -- $check
+              [ "$(mtime "$1" "$2")" = "$3" ] || { echo "$2 in $1: mtime $(mtime "$1" "$2"), want $3"; exit 1; }
+            done
+            ! cmp -s "${first}/boot.fat" "${dated}/boot.fat" || { echo "FAT ignores SOURCE_DATE_EPOCH"; exit 1; }
+            ! cmp -s "${first}/rootfs.cpio" "${dated}/rootfs.cpio" || { echo "newc ignores SOURCE_DATE_EPOCH"; exit 1; }
             inode() { debugfs -R "stat $1" "${first}/rootfs.ext2" 2>/dev/null | sed -n 's/^Inode: *\([0-9]*\).*/\1/p'; }
             [ -n "$(inode /opt/tool)" ] && [ "$(inode /opt/tool)" = "$(inode /opt/tool-link)" ] \
               || { echo "archive hardlink not preserved"; exit 1; }
