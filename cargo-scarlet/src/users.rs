@@ -117,6 +117,23 @@ impl Accounts {
         Ok(accounts)
     }
 
+    /// Give recorded layer metadata the same ownership and directory modes the
+    /// guest tree stream writes, so the later debugfs pass keeps them.
+    pub(super) fn apply_ownership(&self, metadata: &mut super::metadata::CompositionMetadata) {
+        metadata.for_each_mut(|path, node| {
+            if let Some(&(uid, gid)) = path.ancestors().find_map(|a| self.homes.get(a)) {
+                node.uid = uid;
+                node.gid = gid;
+            }
+            if self.homes.contains_key(path) {
+                node.mode = (node.mode & !0o7777) | 0o700;
+            }
+            if path == Path::new("etc") || path == Path::new("home") {
+                node.mode = (node.mode & !0o7777) | 0o755;
+            }
+        });
+    }
+
     /// Stream the same guest tree to the content hash and to mke2fs. Neither
     /// the staging directory nor the host needs chown or a cleartext password.
     pub(super) fn archive(&self, root: &Path, out: impl Write) -> io::Result<()> {
