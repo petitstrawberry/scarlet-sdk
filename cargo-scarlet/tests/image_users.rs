@@ -19,6 +19,33 @@ fn build(project: &Path) -> Output {
         .unwrap()
 }
 
+/// Layer-declared owners, modes and xattrs, inside and outside a home.
+fn write_owned_archive(path: &Path) {
+    let mut builder = tar::Builder::new(fs::File::create(path).unwrap());
+    for (name, uid, mode, body) in [
+        ("opt/tool", 1234, 0o750, b"tool".as_slice()),
+        ("home/alice/data", 77, 0o640, b"data".as_slice()),
+    ] {
+        builder
+            .append_pax_extensions([("SCHILY.xattr.user.scarlet", b"kept".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(mode);
+        header.set_uid(uid);
+        header.set_gid(uid + 1);
+        header.set_mtime(0);
+        header.set_cksum();
+        builder.append_data(&mut header, name, body).unwrap();
+    }
+    builder.into_inner().unwrap();
+}
+
+fn sha256_file(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+
 fn debugfs(image: &Path, query: &str) -> String {
     let output = Command::new("debugfs")
         .arg("-R")
@@ -48,9 +75,14 @@ fn image_accounts_are_private_owned_and_cache_sensitive() {
     .unwrap();
     fs::create_dir_all(root.join("files/home/alice")).unwrap();
     fs::write(root.join("files/home/alice/welcome"), "hello").unwrap();
+    fs::create_dir_all(root.join("files/usr/share")).unwrap();
+    fs::write(root.join("files/usr/share/motd"), "hi").unwrap();
+    let archive = root.join("owned.tar");
+    write_owned_archive(&archive);
     fs::write(
         root.join("scarlet.toml"),
-        r#"
+        format!(
+            r#"
 schema_version=2
 [project]
 name="test"
@@ -58,7 +90,7 @@ name="test"
 path="bsp"
 package="scarlet"
 [bsp.kernel]
-source={path="kernel"}
+source={{path="kernel"}}
 [images.rootfs]
 console-root=true
 format="ext2"
@@ -67,7 +99,16 @@ output="root.ext2"
 kind="copy"
 source="files"
 to="/"
+[[images.rootfs.layers]]
+kind="archive"
+url="file://{}"
+sha256="{}"
+format="tar"
+to="/"
 "#,
+            archive.display(),
+            sha256_file(&archive)
+        ),
     )
     .unwrap();
     let config = r#"
@@ -111,6 +152,10 @@ password-hash-file="hash"
         ("/etc", "0755", "0", "0"),
         ("/home/alice", "0700", "1001", "1010"),
         ("/home/alice/welcome", "0644", "1001", "1010"),
+        ("/home", "0755", "0", "0"),
+        ("/usr/share/motd", "0644", "0", "0"),
+        ("/opt/tool", "0750", "1234", "1235"),
+        ("/home/alice/data", "0640", "1001", "1010"),
         ("/home/bob", "0700", "1002", "1002"),
         ("/root", "0700", "0", "0"),
     ] {
@@ -119,6 +164,10 @@ password-hash-file="hash"
         for pair in [["Mode:", mode], ["User:", uid], ["Group:", gid]] {
             assert!(fields.windows(2).any(|w| w == pair), "{path}: {stat}");
         }
+    }
+    for path in ["/opt/tool", "/home/alice/data"] {
+        let xattrs = debugfs(&image, &format!("ea_list {path}"));
+        assert!(xattrs.contains("user.scarlet"), "{path}: {xattrs}");
     }
     assert!(
         !fs::read_to_string(root.join("scarlet.lock"))

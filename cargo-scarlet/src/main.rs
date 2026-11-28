@@ -1728,10 +1728,6 @@ fn resolve_layers_into(
     Ok(())
 }
 
-fn expand_manifest(project_dir: &Path) -> Result<ExpandedManifest, String> {
-    expand_manifest_for_images(project_dir, &[])
-}
-
 fn select_manifest_images(
     images: &mut BTreeMap<String, ManifestImageSection>,
     selected: &[String],
@@ -1762,6 +1758,11 @@ fn select_manifest_images(
     images.retain(|name, _| included.contains(name));
     topo_sort_images(images)?;
     Ok(())
+}
+
+#[cfg(test)]
+fn expand_manifest(project_dir: &Path) -> Result<ExpandedManifest, String> {
+    expand_manifest_for_images(project_dir, &[])
 }
 
 fn expand_manifest_for_images(
@@ -4185,6 +4186,7 @@ fn archive_node_metadata<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<NodeM
         mtime_sec,
         mtime_nsec,
         xattrs,
+        host_owner: false,
     })
 }
 
@@ -7532,6 +7534,7 @@ to = "/system/scarlet/bin/video_player"
                         ("security.capability".to_string(), capability.clone()),
                         ("user.scarlet".to_string(), vec![0, 0xff, 7]),
                     ]),
+                    host_owner: false,
                 },
             )
             .unwrap();
@@ -8888,6 +8891,11 @@ to = "/system"
                 NodeMetadata::directory(7, 7, 0o750),
             )
             .unwrap();
+        let mut host = NodeMetadata::directory(501, 20, 0o755);
+        host.host_owner = true;
+        metadata
+            .set_entry(PathBuf::from("usr/share"), host)
+            .unwrap();
         accounts.apply_ownership(&mut metadata);
 
         let notes = metadata.get(Path::new("home/alice/notes")).unwrap();
@@ -8899,6 +8907,8 @@ to = "/system"
         assert_eq!((parent.uid, parent.mode), (0, 0o040755));
         let other = metadata.get(Path::new("usr/bin/tool")).unwrap();
         assert_eq!((other.uid, other.gid, other.mode), (7, 7, 0o040750));
+        let host = metadata.get(Path::new("usr/share")).unwrap();
+        assert_eq!((host.uid, host.gid, host.mode), (0, 0, 0o040755));
     }
 
     #[test]
@@ -8935,6 +8945,7 @@ to = "/system"
             mtime_sec: 0,
             mtime_nsec: 0,
             xattrs: BTreeMap::from([("security.capability".to_string(), vec![1, 2, 3])]),
+            host_owner: false,
         };
         metadata
             .set_entry(PathBuf::from("imported/generated"), old)

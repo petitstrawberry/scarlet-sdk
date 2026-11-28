@@ -121,6 +121,12 @@ impl Accounts {
     /// guest tree stream writes, so the later debugfs pass keeps them.
     pub(super) fn apply_ownership(&self, metadata: &mut super::metadata::CompositionMetadata) {
         metadata.for_each_mut(|path, node| {
+            // The account stream writes the guest tree without host identities;
+            // keep host-captured copy layers root-owned in the same way.
+            if node.host_owner {
+                node.uid = 0;
+                node.gid = 0;
+            }
             if let Some(&(uid, gid)) = path.ancestors().find_map(|a| self.homes.get(a)) {
                 node.uid = uid;
                 node.gid = gid;

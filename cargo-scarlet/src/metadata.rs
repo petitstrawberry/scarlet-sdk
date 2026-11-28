@@ -19,6 +19,9 @@ pub(crate) struct NodeMetadata {
     pub(crate) mtime_sec: i64,
     pub(crate) mtime_nsec: u32,
     pub(crate) xattrs: BTreeMap<String, Vec<u8>>,
+    /// UID/GID were read from the builder's filesystem rather than declared by
+    /// a layer, so they describe the host account and not a guest identity.
+    pub(crate) host_owner: bool,
 }
 
 impl NodeMetadata {
@@ -30,6 +33,7 @@ impl NodeMetadata {
             mtime_sec: 0,
             mtime_nsec: 0,
             xattrs: BTreeMap::new(),
+            host_owner: false,
         }
     }
 
@@ -409,6 +413,7 @@ fn node_from_host(metadata: &fs::Metadata) -> NodeMetadata {
             mtime_sec: metadata.mtime(),
             mtime_nsec: metadata.mtime_nsec().try_into().unwrap_or(0),
             xattrs: BTreeMap::new(),
+            host_owner: true,
         }
     }
     #[cfg(not(unix))]
@@ -427,6 +432,7 @@ fn node_from_host(metadata: &fs::Metadata) -> NodeMetadata {
             mtime_sec: 0,
             mtime_nsec: 0,
             xattrs: BTreeMap::new(),
+            host_owner: true,
         }
     }
 }
