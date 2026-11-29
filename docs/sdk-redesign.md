@@ -1,9 +1,14 @@
 # Scarlet SDK architecture redesign
 
-Draft v0.2 — 2026-11-09. Design proposal, not an implemented CLI contract.
-The [current tooling contract](1.0-contract.md) describes existing behavior.
-This draft retains deprecated Cargo and script compatibility paths. The SDK
-release version and manifest schema version will be selected separately.
+Design record, v0.3 — updated 2026-11-29 to match `main`.
+Steps 1 and 2 of the [migration plan](#migration-and-validation) are
+implemented, and step 3 is partly done; see the
+[implementation status](#implementation-status). The interface contracts are
+[artifact composition](artifact-composition.md),
+[external kernel builds](external-kernel.md) and the
+[1.0 tooling contract](1.0-contract.md). This document records the boundaries
+those contracts follow. The deprecated Cargo and script compatibility paths
+stay. The SDK release version is chosen separately.
 
 ## Purpose and ownership
 
@@ -66,8 +71,10 @@ image-generation settings. Do not fetch inputs, invoke Cargo, or run arbitrary
 package-build scripts. Reject unresolved references and legacy build layers
 before writing output images.
 
-Image plugins obey the same boundary. Audit the Limine plugin's boot-file
-acquisition and require resolved boot assets. Legacy post-image hooks belong
+Image plugins obey the same boundary. Artifact composition passes the Limine
+plugin a resolved EFI loader with `no_fetch`. Before writing any images, it
+checks that the plugin's capabilities include the artifact protocol, resolved
+boot assets, reproducible FAT output and the generation epoch. Legacy post-image hooks belong
 to compatibility orchestration, not the composition API. Runners remain an
 explicit operation on generated images.
 
@@ -121,20 +128,26 @@ rewriting the legacy implementation now. Kernel Cargo behavior also stays as-is.
 
 ## Reproducibility and caches
 
-`scarlet.lock` records resolved identities, including bundle references, URL
-hashes, and exact Git commits. Frozen execution must fail on missing or changed
-inputs. Specify local-directory hashing, symlink treatment, and path rebinding
-before claiming that local trees are frozen.
+`scarlet.lock` records the legacy CLI's resolved identities: bundle references,
+URL hashes and exact Git commits. The artifact entry points record their inputs
+in a separate versioned JSON file instead. That file specifies how local
+directories are hashed, how symlinks are treated and how paths are rebound; see
+[remote sources and input identities](artifact-composition.md#remote-sources-and-input-identities).
+Frozen execution fails on missing or changed inputs.
 
 The SDK guarantees input verification and deterministic composition under a
 fixed generation environment. Source-build reproducibility belongs to whoever
 supplies the toolchain and dependencies. Image reproducibility additionally
 requires normalized ordering, timestamps, ownership, filesystem IDs, partition
 GUIDs, and fixed image-tool behavior; input hashes alone are insufficient.
+Every timestamp the inputs do not declare comes from one generation epoch:
+`SOURCE_DATE_EPOCH`, or 1980-01-01 UTC when it is unset. The epoch is part of
+each image's identity.
 
 Retain acquisition caches. Do not introduce a general-purpose build-output
 cache. Image reuse is permitted only with keys covering resolved inputs,
-composition settings, and the relevant generation environment. Existing Cargo
+composition settings, and the relevant generation environment. `compose`
+regenerates its images on every run, and a caller such as Nix may reuse them. Existing Cargo
 caches are not automatically deleted during migration; cleanup tools must not
 remove caller-owned Cargo directories.
 
@@ -173,37 +186,55 @@ configuration, an artifact-only path with no generic userspace builds, and
 byte-identical images from identical resolved inputs and a fixed generation
 environment. Verify determinism using fresh output directories, not cache hits.
 
-## Implementation status on this branch
+## Implementation status
 
-Shared types (`model`), resolution (`source`), kernel generation/build (`kernel`),
-image orchestration (`image`), and filesystem generation (`composition`) are
-separated. Kernel-only operations no longer expand image bundles. Bundle
-expansion rejects cycles and excessive nesting while allowing repeated includes.
+As of 2026-11-29 on `main`:
 
-Cargo and script builds issue deprecation warnings and preserve their original
-execution, environment, artifact lookup, output reuse, and cache behavior.
-The attempted host-environment/artifact-discovery rewrite has been reverted.
+1. **Core separation — done.** Shared types (`model`), resolution (`source`),
+   kernel generation and build (`kernel`), image orchestration (`image`) and
+   filesystem generation (`composition`, `metadata`, `users`) are separate
+   modules. Kernel-only operations no longer expand image bundles. Bundle
+   expansion rejects cycles and excessive nesting but allows repeated includes.
+   Cargo and script builds issue deprecation warnings and otherwise behave as
+   before: same execution, environment, artifact lookup, output reuse and
+   caches.
+2. **Artifact entry points — done.** `resolve` and `compose` implement the
+   artifact-only boundary. The proposed `image build` spelling was not
+   introduced. Both commands accept external bindings, a versioned input file,
+   a work directory outside the sources, and the `--no-fetch` and `--frozen`
+   modes. Composition rejects Cargo, script and source-app layers before
+   staging. It accepts local archives, prebuilt `.app` inputs and supplied
+   Limine EFI loaders; see [artifact composition](artifact-composition.md).
+   `kernel resolve` and `kernel build` build the kernel in a separate work
+   directory with a toolchain the caller supplies. They also populate the
+   runtime symbol table without changing the ELF layout; see
+   [external kernel builds](external-kernel.md). The
+   [AArch64 QEMU validation](validation/kernel-symbols-qemu.md) boots through
+   this route.
+3. **Reproducible composition — done.** `newc`, ext2, `gpt-ext2`, FAT/`gpt`
+   and `limine-uefi` images are byte-identical across fresh work directories:
+   - ext2 trees are streamed in sorted order and keep hardlinks.
+   - Owners, modes, mtimes and xattrs declared by archive layers are applied.
+   - Image console accounts own their homes, and every other file is owned by
+     root.
+   - Filesystem UUIDs, GPT GUIDs and FAT serials are derived from the inputs.
+   - One `SOURCE_DATE_EPOCH` generation epoch covers every timestamp the
+     inputs do not declare.
+4. **Nix integration — partial.** `lib.mkKernel` and `lib.mkImage` run the
+   same CLI operations offline on read-only store inputs, with pinned
+   e2fsprogs and mtools. The flake checks cover read-only inputs, an
+   independently built userspace artifact, byte equality across derivations,
+   and the effect of `sourceDateEpoch`. Still to do: separate kernel and
+   userspace derivations for the reference projects, and migrating the
+   distribution's bundles.
+5. **Legacy retirement — not started.** The legacy `build`, `image` and `run`
+   commands, and their Cargo and script behavior, remain available.
 
-Artifact-based operations now use `resolve` and `compose`; the proposed
-`image build` spelling has not been introduced. See the
-[implemented interface](artifact-composition.md). Resolved inputs are recorded
-in a separate versioned JSON file. Both operations accept external bindings and
-a work directory outside read-only project sources. Frozen/no-fetch modes,
-local archive composition, prebuilt app inputs, and supplied Limine EFI loaders
-are supported. `lib.mkImage` integrates this flow with an external Nix package.
+Known gaps:
 
-Kernel build isolation is available through `kernel resolve` / `kernel build`
-and `lib.mkKernel`; see [external kernel builds](external-kernel.md). Source BSPs,
-kernels and modules remain read-only while Cargo and generated files live in a
-separate work directory. The caller supplies the toolchain, lock and dependencies.
-The new build path populates the reserved runtime symbol table without changing
-ELF layout; [AArch64 QEMU boot validation](validation/kernel-symbols-qemu.md)
-confirms runtime registration and startup through the artifact composition route.
-
-Artifact composition generates reproducible `newc`, ext2, FAT, and GPT images
-with fixed image tools. The flake checks byte equality across two independent
-image derivations. See the [tool requirements and check](artifact-composition.md#image-reproducibility).
-
-Separate reference-project kernel/userspace derivations and distribution-wide
-bundle migration remain later work. The legacy CLI and its Cargo/script behavior
-remain available during migration.
+- `password-hash-file` for image accounts is read from the project directory,
+  and frozen composition does not cover it with an input identity.
+- Archive layers reject tar entries whose uid or gid field is blank, instead of
+  treating them as root.
+- There is no artifact-only runner. `run` keeps the compatibility
+  orchestration.
