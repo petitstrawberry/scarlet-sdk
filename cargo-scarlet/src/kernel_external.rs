@@ -163,7 +163,7 @@ fn prepare(args: &KernelInputs, project: &Path, work: &Path) -> Result<Prepared,
         if id.is_empty() || !Path::new(path).is_absolute() {
             return Err("--bind requires a nonempty identity and absolute path".into());
         }
-        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let path = fs::canonicalize(path).map_err(|e| path_error(path, e))?;
         let revision = if id.starts_with("git:") {
             Some(
                 id.rsplit_once("#rev:")
@@ -190,7 +190,10 @@ fn prepare(args: &KernelInputs, project: &Path, work: &Path) -> Result<Prepared,
     for name in ["scarlet.toml", "scarlet.local.toml"] {
         if project.join(name).exists() {
             let path = resolver.file(name, project)?;
-            if path != fs::canonicalize(project.join(name)).map_err(|e| e.to_string())? {
+            if path
+                != fs::canonicalize(project.join(name))
+                    .map_err(|e| path_error(project.join(name), e))?
+            {
                 return Err("kernel project bindings must identify the actual manifest".into());
             }
         }
@@ -257,7 +260,7 @@ fn prepare(args: &KernelInputs, project: &Path, work: &Path) -> Result<Prepared,
     if args.target.is_none() && manifest.bsp.is_some() {
         let config = bsp_source.join(".cargo/config.toml");
         if files.get(Path::new(".cargo/config.toml"))
-            != Some(&fs::canonicalize(config).map_err(|e| e.to_string())?)
+            != Some(&fs::canonicalize(&config).map_err(|e| path_error(&config, e))?)
         {
             return Err(
                 "BSP target configuration binding must identify the actual configuration".into(),
@@ -351,7 +354,7 @@ fn resolve_crate_source(
         let absolute = normalize_path_lexically(&resolve_path(base, &path));
         let identity = format!("file:{}", absolute.display());
         if !path.starts_with("input:") && !resolver.has_binding(&identity) {
-            let root = fs::canonicalize(absolute).map_err(|e| e.to_string())?;
+            let root = fs::canonicalize(&absolute).map_err(|e| path_error(&absolute, e))?;
             require_crate(&root)?;
             pin_source_inventory(&root, resolver)?;
             return Ok(root);
@@ -394,7 +397,7 @@ fn find_git_package(root: &Path, package: &str, found: &mut Vec<PathBuf>) -> Res
         {
             continue;
         }
-        let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| path_error(entry.path(), e))?;
         if meta.is_dir() {
             find_git_package(&entry.path(), package, found)?;
         }
@@ -406,7 +409,10 @@ fn pin_source_inventory(root: &Path, resolver: &mut inputs::Resolver) -> Result<
     let mut files = BTreeMap::new();
     collect_bsp(root, root, resolver, &mut files)?;
     for (relative, bound) in files {
-        if fs::canonicalize(root.join(relative)).map_err(|e| e.to_string())? != bound {
+        if fs::canonicalize(root.join(&relative))
+            .map_err(|e| path_error(root.join(&relative), e))?
+            != bound
+        {
             return Err("source crate files must identify their actual source; rebind the whole crate tree instead".into());
         }
     }
@@ -418,14 +424,16 @@ fn collect_crate_graph(
     resolver: &mut inputs::Resolver,
     seen: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
-    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let root = fs::canonicalize(root).map_err(|e| path_error(root, e))?;
     if !seen.insert(root.clone()) {
         return Ok(());
     }
     pin_source_inventory(&root, resolver)?;
-    let value: toml::Value =
-        toml::from_str(&fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let value: toml::Value = toml::from_str(
+        &fs::read_to_string(root.join("Cargo.toml"))
+            .map_err(|e| path_error(root.join("Cargo.toml"), e))?,
+    )
+    .map_err(|e| e.to_string())?;
     fn paths(value: &toml::Value, out: &mut Vec<String>) {
         if let Some(table) = value.as_table() {
             for section in ["dependencies", "build-dependencies", "dev-dependencies"] {
@@ -491,7 +499,7 @@ fn collect_bsp(
         {
             continue;
         }
-        let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| path_error(entry.path(), e))?;
         if meta.file_type().is_symlink() && entry.path().is_dir() {
             return Err(format!(
                 "BSP directory symlinks must be materialized before building: {}",
@@ -608,7 +616,7 @@ fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(
     fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
     let config_path = config_dir.join("config.toml");
     let mut config: toml::Value = if config_path.exists() {
-        toml::from_str(&fs::read_to_string(&config_path).map_err(|e| e.to_string())?)
+        toml::from_str(&fs::read_to_string(&config_path).map_err(|e| path_error(&config_path, e))?)
             .map_err(|e| e.to_string())?
     } else {
         toml::Value::Table(Default::default())
@@ -835,7 +843,7 @@ fn rewrite_bsp_manifest(bsp: &Path, source: &Path, stage: &Path) -> Result<(), S
     }
     let path = bsp.join("Cargo.toml");
     let mut manifest: toml::Value =
-        toml::from_str(&fs::read_to_string(&path).map_err(|e| e.to_string())?)
+        toml::from_str(&fs::read_to_string(&path).map_err(|e| path_error(&path, e))?)
             .map_err(|e| e.to_string())?;
     let table = manifest
         .as_table_mut()
@@ -873,4 +881,10 @@ fn rewrite_bsp_manifest(bsp: &Path, source: &Path, stage: &Path) -> Result<(), S
         .or_insert_with(|| toml::Value::Table(Default::default()));
     fs::write(path, toml::to_string(&manifest).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())
+}
+
+/// An I/O error with the path it concerns, e.g. a path dependency the caller
+/// left out of the supplied source tree.
+fn path_error(path: impl AsRef<Path>, error: std::io::Error) -> String {
+    format!("{}: {error}", path.as_ref().display())
 }
