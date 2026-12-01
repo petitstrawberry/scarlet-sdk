@@ -16,12 +16,29 @@ The SDK owns Scarlet system configuration and image generation. External build
 systems own general-purpose package builds, build dependencies, toolchains, and
 build-output caches. Nix is the recommended integration, but is not required.
 
+Whoever owns a source owns its build; consumers see only its outputs. Callers
+such as Nix invoke the SDK, as `lib.mkKernel` and `lib.mkImage` do; the SDK
+neither runs Nix nor builds userspace. A Scarlet image therefore combines:
+
+- the toolchain (the Rust fork and scarlet-rust-nix), which owns the Scarlet
+  targets, their standard library, link behavior such as imports from the
+  resident `/bin/scarlet-ld`, and `lib.buildRustPackage` for building Cargo
+  packages for those targets offline;
+- each project, which builds its own userspace software with that toolchain
+  and publishes the outputs, for example as a flake package; the consuming
+  project receives them as `input:` artifacts and need not know how they are
+  built;
+- the SDK, which builds the kernel, packages prebuilt executables as `.app`
+  directories and composes images from all of these outputs.
+
 | Responsibility | Owner |
 | --- | --- |
 | Kernel source acquisition | SDK resolver or external system |
 | BSP configuration, kernel/module aggregation, kernel build procedure | SDK |
 | Compiler, Cargo, dependencies, build environment | Caller |
-| General-purpose userspace package builds | External system; deprecated Cargo compatibility adapter during migration |
+| General-purpose userspace package builds | The project that owns the source, with the toolchain's builder; deprecated Cargo compatibility adapter during migration |
+| Scarlet target definition and link behavior | Toolchain |
+| `.app` packaging of prebuilt executables | SDK |
 | Arbitrary script builds | External system after migration |
 | Bundle acquisition, expansion, cycle detection, composition | SDK |
 | File/library placement, rootfs and boot-image generation | SDK |
