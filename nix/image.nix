@@ -37,6 +37,8 @@ pkgs.runCommand name ({ nativeBuildInputs = [ sdk ] ++ imageTools; }
   # Only derivation-local intermediate trees are removed; source/store inputs are read-only.
   rm -rf "$work/.scarlet/staging" "$work/.scarlet/cache" "$work/.scarlet/image-stamps"
   rm -f "$work/.scarlet-operation.lock"
+  # Leave no directories that held only that state; images may live below .scarlet.
+  find "$work/.scarlet" -depth -type d -empty -delete 2>/dev/null || true
   mkdir -p "$out"
   cp -R "$work/." "$out/"
 ''
