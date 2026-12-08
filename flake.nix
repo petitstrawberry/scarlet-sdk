@@ -105,6 +105,12 @@
               llvmSource = llvm-src;
               scarletAbiHash = scarlet-abi-src.narHash;
             };
+            scarlet-native-runtime-riscv64 = import ./scarlet-libc/native/default.nix {
+              inherit pkgs rustToolchain;
+              llvmSource = llvm-src;
+              scarletAbiHash = scarlet-abi-src.narHash;
+              arch = "riscv64";
+            };
             default = cargo-scarlet;
           };
           devShell = pkgs.mkShell {
