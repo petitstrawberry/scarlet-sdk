@@ -1,6 +1,6 @@
 # Native C/C++ support
 
-This module owns the native AArch64 C ABI facilities needed in addition to
+This module owns the native AArch64 and RISC-V 64 C ABI facilities needed in addition to
 the Rust `libscarlet_c.a` backend. It builds `libscarlet_cxx_support.a` and the
 opt-in `libscarlet_c_startup.a`; applications use the same allocation, errno,
 pthread, descriptor and stream implementation as Rust libc. The companion
@@ -30,11 +30,13 @@ cmake --build scarlet-libc/target/native-c-support
 cmake --install scarlet-libc/target/native-c-support
 ```
 
-The bootstrap toolchain selects AArch64 ELF, Scarlet C headers and Clang
+For RISC-V 64, use `cmake/riscv64-scarlet.cmake`, which also selects the
+`rv64gc` ISA and the `lp64d` ABI instead of bare-metal Clang's soft-float
+default. Each toolchain selects its architecture's ELF, Scarlet C headers and Clang
 builtin headers, without host C/C++ include directories or libraries. LLVM
 support must come from the SDK's declared dependency revision. An installed
 SDK toolchain may instead select the native target and include paths itself.
-Build the Rust libc for `aarch64-unknown-scarlet` with the matching Scarlet
+Build the Rust libc for `aarch64-unknown-scarlet` (or `riscv64gc-unknown-scarlet`) with the matching Scarlet
 Rust toolchain and `--features external-format`, then install `libscarlet_c.a`
 in the same prefix. The feature selects this companion's printf provider.
 
@@ -89,12 +91,16 @@ and does not replace or suppress any callback.
 - AArch64 `setjmp`/`longjmp` preserve the AAPCS64 callee-saved integer
   registers, SP/LR and low 64 bits of v8–v15. `longjmp(..., 0)` returns 1.
   No signal-mask variant is supplied. x18 restoration is disabled by default;
-  retained PAC variants require separate acceptance before use.
+  retained PAC variants require separate acceptance before use. RISC-V 64
+  `setjmp`/`longjmp`, adapted from LLVM libc, preserve ra, sp, s0–s11 and
+  fs0–fs11 under the lp64d ABI, with the same `longjmp(..., 0)` behavior.
 - `lround`/`lroundf`/`llround`/`llroundf` use ties away from zero independently
   of FPCR and do not introduce inexact on successful conversion. Invalid
   operands return the signed minimum and raise architectural invalid while
   preserving existing FPSR flags. `lrint` obeys FPCR and records inexact.
-  `fegetround`/`fesetround` implement the AArch64 rounding-mode API only.
+  `fegetround`/`fesetround` implement the rounding-mode API only. On RISC-V
+  64 the same functions use frm and fflags in place of FPCR and FPSR, and the
+  `FE_*` rounding constants are the frm encodings.
 - `rand`/`srand` use a deterministic, atomic 32-bit LCG with a 31-bit result.
   Cryptographic callers must use the native entropy APIs.
 - `mkdtemp`, `mkstemp`, `mkostemp` and `tmpfile` use actual native entropy and
@@ -146,4 +152,5 @@ The integrated archives passed all three fixtures on 2026-10-13 in real
 AArch64/HVF guests with one and two CPUs: 68 native support checks, 176
 rounding checks over 5632 calls, and 12 startup checks with exact destructor
 order. Every child exited 0. These results do not replace acceptance of each
-newly built SDK artifact or establish RV64 support for this companion.
+newly built SDK artifact or establish RV64 support for this companion. The
+RISC-V 64 archives have passed only the build's link and ELF checks.

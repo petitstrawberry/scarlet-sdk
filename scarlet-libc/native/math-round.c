@@ -3,8 +3,8 @@
 #include <math.h>
 #include <stdint.h>
 
-#if !defined(__aarch64__)
-#error "The native Scarlet rounding runtime requires AArch64"
+#if !defined(__aarch64__) && !(defined(__riscv) && __riscv_flen >= 64)
+#error "The native Scarlet rounding runtime requires AArch64 or RISC-V with D"
 #endif
 _Static_assert(CHAR_BIT == 8 && sizeof(long) == 8 && sizeof(long long) == 8,
     "The native Scarlet rounding runtime requires LP64");
@@ -20,8 +20,13 @@ static long invalid_result(void)
 {
     double ignored;
     const double zero = 0.0;
+#if defined(__aarch64__)
     __asm__ volatile("fdiv %d0, %d1, %d1"
         : "=w"(ignored) : "w"(zero) : "memory");
+#else
+    __asm__ volatile("fdiv.d %0, %1, %1"
+        : "=f"(ignored) : "f"(zero) : "memory");
+#endif
     return LONG_MIN;
 }
 

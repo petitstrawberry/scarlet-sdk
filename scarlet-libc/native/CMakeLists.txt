@@ -4,8 +4,16 @@ project(ScarletCXXSupport VERSION 0.1.0 LANGUAGES C CXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Scarlet")
     message(FATAL_ERROR "Use a native Scarlet cross toolchain; host runtime builds are unsupported")
 endif()
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    message(FATAL_ERROR "This companion currently implements the native AArch64 ABI")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(SCARLET_ARCH aarch64)
+    set(SCARLET_ARCH_SOURCES setjmp.cpp longjmp.cpp fenv-aarch64.c lrint.c fma-aarch64.c)
+    set(SCARLET_ARCH_OPTIONS -mno-outline-atomics)
+elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
+    set(SCARLET_ARCH riscv64)
+    set(SCARLET_ARCH_SOURCES setjmp-riscv64.cpp longjmp-riscv64.cpp fenv-riscv64.c lrint-riscv64.c fma-riscv64.c)
+    set(SCARLET_ARCH_OPTIONS)
+else()
+    message(FATAL_ERROR "This companion implements the native AArch64 and RISC-V 64 ABIs")
 endif()
 
 set(SCARLET_LLVM_LIBC_SOURCE_DIR "" CACHE PATH "Pinned LLVM libc source directory, containing shared/ and src/")
@@ -16,8 +24,8 @@ endif()
 
 add_library(scarlet_cxx_support STATIC
     exit.cpp float-conversion.cpp printf.cpp locale.c locale-perror.c strftime.cpp stream-config.c semaphore.c path-extensions.c
-    temporary-files.c tmpfile.c rand.c scanf.cpp setjmp.cpp longjmp.cpp
-    fenv-aarch64.c lrint.c fma-aarch64.c math-round.c)
+    temporary-files.c tmpfile.c rand.c scanf.cpp math-round.c
+    ${SCARLET_ARCH_SOURCES})
 target_sources(scarlet_cxx_support PRIVATE "${SCARLET_LLVM_LIBC_SOURCE_DIR}/src/time/time_utils.cpp")
 target_compile_definitions(scarlet_cxx_support PRIVATE
     LIBC_NAMESPACE=__llvm_libc LIBC_ERRNO_MODE=LIBC_ERRNO_MODE_SYSTEM_INLINE)
@@ -32,7 +40,7 @@ target_include_directories(scarlet_cxx_support
            $<INSTALL_INTERFACE:include>
     PRIVATE "${SCARLET_LLVM_LIBC_SOURCE_DIR}")
 target_compile_options(scarlet_cxx_support PRIVATE
-    -ffunction-sections -fdata-sections -fno-stack-protector -mno-outline-atomics
+    -ffunction-sections -fdata-sections -fno-stack-protector ${SCARLET_ARCH_OPTIONS}
     -Wall -Wextra -Werror
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
@@ -55,7 +63,7 @@ include(CMakePackageConfigHelpers)
 install(TARGETS scarlet_cxx_support scarlet_c_startup EXPORT ScarletCXXSupportTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY ../include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES cmake/aarch64-scarlet.cmake DESTINATION share/scarlet/cmake)
+install(FILES cmake/${SCARLET_ARCH}-scarlet.cmake DESTINATION share/scarlet/cmake)
 install(DIRECTORY cmake/Platform DESTINATION share/scarlet/cmake)
 install(EXPORT ScarletCXXSupportTargets NAMESPACE Scarlet::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ScarletCXXSupport)

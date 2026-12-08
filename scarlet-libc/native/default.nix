@@ -1,6 +1,13 @@
-{ pkgs, rustToolchain, llvmSource, scarletAbiHash }:
+{ pkgs, rustToolchain, llvmSource, scarletAbiHash, arch ? "aarch64" }:
 let
-  target = "aarch64-unknown-scarlet";
+  target = { aarch64 = "aarch64-unknown-scarlet"; riscv64 = "riscv64gc-unknown-scarlet"; }.${arch};
+  # The bare-metal triple Clang compiles C and C++ for, with its ABI options.
+  cTarget = "${arch}-unknown-none-elf";
+  archFlags = {
+    aarch64 = "-mno-outline-atomics";
+    # Bare-metal Clang defaults to the soft-float lp64 ABI.
+    riscv64 = "-march=rv64gc -mabi=lp64d";
+  }.${arch};
   lib = pkgs.lib;
   sources = lib.cleanSource ../.;
   rustPlatform = pkgs.makeRustPlatform {
@@ -33,7 +40,7 @@ let
   lld = pkgs.llvmPackages_21.lld;
 in
 pkgs.stdenvNoCC.mkDerivation {
-  pname = "scarlet-native-runtime";
+  pname = "scarlet-native-runtime-${arch}";
   version = "0.1.0";
   src = sources;
   nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.python3 clang llvm lld ];
@@ -45,8 +52,8 @@ pkgs.stdenvNoCC.mkDerivation {
     cross_cxx=${clang}/bin/clang++
     resource=$($cross_cc -print-resource-dir)
     headers="$PWD/include"
-    toolchain="$PWD/native/cmake/aarch64-scarlet.cmake"
-    flags="-nostdinc -isystem $resource/include -isystem $headers -D__scarlet__=1 -fno-stack-protector -mno-outline-atomics"
+    toolchain="$PWD/native/cmake/${arch}-scarlet.cmake"
+    flags="-nostdinc -isystem $resource/include -isystem $headers -D__scarlet__=1 -fno-stack-protector ${archFlags}"
     common=(
       -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON
@@ -61,7 +68,7 @@ pkgs.stdenvNoCC.mkDerivation {
     cmake --install c-support
     cmake -S ${llvmSource}/runtimes -B cxx "''${common[@]}" \
       '-DLLVM_ENABLE_RUNTIMES=libcxx;libcxxabi' \
-      -DLLVM_DEFAULT_TARGET_TRIPLE=aarch64-unknown-none-elf \
+      -DLLVM_DEFAULT_TARGET_TRIPLE=${cTarget} \
       -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
       -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_DOCS=OFF \
       -DLIBCXX_INCLUDE_BENCHMARKS=OFF \
@@ -92,17 +99,17 @@ pkgs.stdenvNoCC.mkDerivation {
   installCheckPhase = ''
     runHook preInstallCheck
     resource=$(${clang}/bin/clang -print-resource-dir)
-    ${clang}/bin/clang++ --target=aarch64-unknown-none-elf \
+    ${clang}/bin/clang++ --target=${cTarget} \
       -nostdinc -nostdinc++ -isystem "$out/include/c++/v1" \
       -isystem "$out/include" -isystem "$resource/include" \
       -D__scarlet__=1 -std=c++20 -O2 -fno-exceptions -fno-rtti \
-      -fno-stack-protector -mno-outline-atomics \
+      -fno-stack-protector ${archFlags} \
       -c tests/native-runtime-link.cpp -o native-runtime-link.o
-    ${clang}/bin/clang++ --target=aarch64-unknown-none-elf \
+    ${clang}/bin/clang++ --target=${cTarget} \
       -nostdinc -nostdinc++ -isystem "$out/include/c++/v1" \
       -isystem "$out/include" -isystem "$resource/include" \
       -D__scarlet__=1 -std=c++20 -O2 -fPIC -fvisibility=hidden \
-      -fno-exceptions -fno-rtti -fno-stack-protector -mno-outline-atomics \
+      -fno-exceptions -fno-rtti -fno-stack-protector ${archFlags} \
       -c tests/native-runtime-shared.cpp -o native-runtime-shared.o
     ${lld}/bin/ld.lld -shared --gc-sections -z max-page-size=4096 \
       --exclude-libs ALL native-runtime-shared.o --start-group \
@@ -115,9 +122,9 @@ pkgs.stdenvNoCC.mkDerivation {
     sys.path.insert(0, "tests")
     from elf_audit import Elf
     report = Elf(Path("libnative-runtime-shared.so")).report()
-    assert report["machine"] == "aarch64", report
+    assert report["machine"] == "${arch}", report
     assert not report["tls"] and not report["textrel"], report
-    assert set(report["relocations"]) <= {"ABS64", "GLOB_DAT", "JUMP_SLOT", "RELATIVE"}, report
+    assert set(report["relocations"]) <= {"ABS64", "GLOB_DAT", "JUMP_SLOT", "RELATIVE", "64"}, report
     PY
     ${lld}/bin/ld.lld -static --gc-sections --no-undefined -e _start \
       --wrap=main --undefined=__wrap_main -z max-page-size=4096 \
@@ -129,10 +136,10 @@ pkgs.stdenvNoCC.mkDerivation {
     # Raw upstream LLD produces a generic ELF. This checks the installed
     # archive closure, not Native C startup. Native Rust consumers use the
     # Scarlet compiler's final link and OSABI handling.
-    python3 tests/elf_audit.py --machine aarch64 native-runtime-link
+    python3 tests/elf_audit.py --machine ${arch} native-runtime-link
     runHook postInstallCheck
   '';
-  meta.description = "AArch64 Scarlet C/C++ runtime";
+  meta.description = "Scarlet C/C++ runtime for ${arch}";
   passthru.tests.libc = rustPlatform.buildRustPackage {
     pname = "scarlet-libc-tests";
     version = "0.1.0";

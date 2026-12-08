@@ -53,8 +53,8 @@
       "source": "webcore-port/runtime/math-round.c",
       "sha256": "dd8bf61afea0a5757011615a9f89fcd3f9fcacb6a96fdc79888c78a9987a39dd",
       "product_source": "math-round.c",
-      "product_sha256": "dd8bf61afea0a5757011615a9f89fcd3f9fcacb6a96fdc79888c78a9987a39dd",
-      "byte_identical": true
+      "product_sha256": "2f3e480ce9902a5aeac9723d7c83f42ec5e035b021377da7de9ba5b6e549bc32",
+      "byte_identical": false
     }
   ],
   "llvm_version": "21.1.8",
