@@ -276,7 +276,10 @@ fn write_and_apply_metadata_commands(
             .map_err(|error| error.to_string())?;
         let (mtime_low, mtime_extra) = ext2_mtime_fields(node.mtime_sec, node.mtime_nsec)
             .map_err(|error| format!("{error} at {}", path.display()))?;
-        writeln!(commands, "sif {quoted_path} mtime {mtime_low}")
+        // `mtime` parses its value as a date before a number, and glibc's
+        // strptime reads 2147483648 as 2147-04-08 03:06:48. `mtime_lo` sets
+        // the raw low word.
+        writeln!(commands, "sif {quoted_path} mtime_lo {mtime_low}")
             .map_err(|error| error.to_string())?;
         writeln!(commands, "sif {quoted_path} mtime_extra {mtime_extra}")
             .map_err(|error| error.to_string())?;
