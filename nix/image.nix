@@ -35,6 +35,10 @@ pkgs.runCommand name ({ nativeBuildInputs = [ sdk ] ++ imageTools; }
   cargo-scarlet resolve ${common} ${resolveArgs} --work-dir "$work" --output "$resolved"
   cargo-scarlet compose ${common} --work-dir "$work" --inputs "$resolved" --frozen
   # Only derivation-local intermediate trees are removed; source/store inputs are read-only.
+  # Staging copies keep the store's read-only modes, so make them removable first.
+  for state in "$work/.scarlet/staging" "$work/.scarlet/cache" "$work/.scarlet/image-stamps"; do
+    if [ -e "$state" ]; then chmod -R u+w "$state"; fi
+  done
   rm -rf "$work/.scarlet/staging" "$work/.scarlet/cache" "$work/.scarlet/image-stamps"
   rm -f "$work/.scarlet-operation.lock"
   # Leave no directories that held only that state; images may live below .scarlet.
