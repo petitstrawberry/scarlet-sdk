@@ -139,7 +139,11 @@ impl CompositionMetadata {
         let metadata = fs::symlink_metadata(source)
             .map_err(|error| format!("failed to inspect {}: {error}", source.display()))?;
         if !skip_root {
-            self.set_entry(destination.to_path_buf(), node_from_host(&metadata))?;
+            let mut node = node_from_host(&metadata);
+            if in_nix_store(source) && !metadata.file_type().is_symlink() {
+                node.mode |= 0o200;
+            }
+            self.set_entry(destination.to_path_buf(), node)?;
         }
         if !metadata.file_type().is_dir() {
             return Ok(());
@@ -434,6 +438,14 @@ fn ensure_relative(path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The Nix store removes every write bit from its contents, so a tree copied
+/// from it would otherwise reach the image read-only. Restore the owner's write
+/// bit, which gives the modes the same tree has in a source checkout.
+fn in_nix_store(path: &Path) -> bool {
+    let store = std::env::var_os("NIX_STORE").unwrap_or_else(|| "/nix/store".into());
+    path.starts_with(store)
 }
 
 fn node_from_host(metadata: &fs::Metadata) -> NodeMetadata {
