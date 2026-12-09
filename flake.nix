@@ -140,6 +140,32 @@
             project = ./nix/tests/kernel-project;
             target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
           };
+        # The kernel does not depend on where it is built: the work directory
+        # is a fresh temporary one in most builds.
+        external-kernel-reproducible =
+          let
+            pkgs = import nixpkgs { inherit system; };
+            toolchain = scarlet-rust-toolchain.packages.${system}.scarlet-rust-toolchain;
+            project = ./nix/tests/kernel-project;
+            target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+          in
+          pkgs.runCommand "scarlet-kernel-reproducible" {
+            nativeBuildInputs = [ (mkSystem system).packages.cargo-scarlet toolchain pkgs.stdenv.cc ];
+            RUSTC = "${toolchain}/bin/rustc";
+          } ''
+            export CARGO_HOME="$TMPDIR/cargo-home"
+            build() {
+              cargo-scarlet kernel resolve --project ${project} --target ${target} --no-fetch \
+                --work-dir "$1" --output "$1.json"
+              cargo-scarlet kernel build --project ${project} --target ${target} --no-fetch \
+                --work-dir "$1" --inputs "$1.json" --frozen --release \
+                --cargo ${toolchain}/bin/cargo --toolchain-bin ${toolchain}/bin
+            }
+            build "$TMPDIR/first"
+            build "$TMPDIR/second/elsewhere"
+            cmp "$TMPDIR/first/kernel.elf" "$TMPDIR/second/elsewhere/kernel.elf"
+            touch "$out"
+          '';
         artifact-image = import ./nix/image.nix {
           pkgs = import nixpkgs { inherit system; };
           sdk = (mkSystem system).packages.cargo-scarlet;
