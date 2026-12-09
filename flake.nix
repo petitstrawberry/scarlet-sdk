@@ -127,6 +127,7 @@
     in
     {
       lib.mkImage = import ./nix/image.nix;
+      lib.mkImages = import ./nix/images.nix;
       lib.mkKernel = import ./nix/kernel.nix;
       packages = forAllSystems (system: (mkSystem system).packages);
       checks = forAllSystems (system: {
@@ -148,6 +149,71 @@
           images = [ "rootfs" ];
           imageTools = [ ];
         };
+        # Images given as Nix values compose to the bytes of the same manifest.
+        images-from-nix =
+          let
+            pkgs = import nixpkgs { inherit system; };
+            sdk = (mkSystem system).packages.cargo-scarlet;
+            hello = pkgs.writeText "hello" "Scarlet artifact composition\n";
+            kernel = pkgs.writeText "fixture-kernel" "kernel payload\n";
+            limineEfi = pkgs.writeText "fixture-efi" "EFI payload\n";
+            target = "aarch64-unknown-none-elf";
+            etc = [ { kind = "copy"; source = hello; to = "/etc/hello"; } ];
+            fromManifest = import ./nix/image.nix {
+              inherit pkgs sdk target kernel limineEfi;
+              project = ./nix/tests/project;
+              bindings."input:hello" = hello;
+              bindings."https://example.invalid/owned.tar" = ./nix/tests/owned.tar;
+            };
+            fromNix = import ./nix/images.nix {
+              inherit pkgs sdk target kernel limineEfi;
+              images = {
+                rootfs = { format = "newc"; output = "rootfs.cpio"; layers = [ etc ]; };
+                ext2 = {
+                  format = "ext2";
+                  output = "rootfs.ext2";
+                  size-mib = 16;
+                  console-root = true;
+                  users = [ { name = "alice"; uid = 1000; } ];
+                  layers = [
+                    etc
+                    [
+                      {
+                        kind = "archive";
+                        url = "https://example.invalid/owned.tar";
+                        src = ./nix/tests/owned.tar;
+                        sha256 = "5a1e0ff8385437cc89394ba993e18aac9a721bdba3a2f57ca0076513f69c8387";
+                        format = "tar";
+                        to = "/";
+                      }
+                    ]
+                  ];
+                };
+                gpt-ext2 = { format = "gpt-ext2"; output = "rootfs.gpt"; size-mib = 16; layers = etc; };
+                boot = {
+                  format = "limine-uefi";
+                  output = "boot.fat";
+                  deps = [ "rootfs" ];
+                  layers = [ { kind = "image"; source = "rootfs"; to = "/boot/initramfs"; } ];
+                };
+                disk = {
+                  format = "gpt";
+                  output = "disk.img";
+                  deps = [ "boot" "ext2" ];
+                  partitions = [
+                    { name = "EFI"; type = "efi"; source = "boot"; }
+                    { name = "root"; type = "linux"; source = "ext2"; }
+                  ];
+                };
+              };
+            };
+          in
+          pkgs.runCommand "scarlet-images-from-nix" { } ''
+            for image in rootfs.cpio rootfs.ext2 rootfs.gpt boot.fat disk.img; do
+              cmp "${fromManifest}/$image" "${fromNix}/$image"
+            done
+            touch "$out"
+          '';
         artifact-image-reproducibility =
           let
             pkgs = import nixpkgs { inherit system; };
