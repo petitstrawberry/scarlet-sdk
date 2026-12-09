@@ -240,6 +240,39 @@
             done
             touch "$out"
           '';
+        # The store has no write bits; copies from it get the owner's back.
+        store-copy-modes =
+          let
+            pkgs = import nixpkgs { inherit system; };
+            tree = pkgs.runCommand "store-copy-tree" { } ''
+              mkdir -p "$out/dir"
+              echo data > "$out/dir/file"
+              printf '#!/bin/sh\n' > "$out/dir/tool"
+              chmod +x "$out/dir/tool"
+            '';
+            image = import ./nix/images.nix {
+              inherit pkgs;
+              sdk = (mkSystem system).packages.cargo-scarlet;
+              target = "aarch64-unknown-none-elf";
+              kernel = null;
+              images.rootfs = {
+                format = "ext2";
+                output = "rootfs.ext2";
+                size-mib = 16;
+                layers = [ { kind = "copy"; source = tree; to = "/tree"; } ];
+              };
+            };
+          in
+          pkgs.runCommand "scarlet-store-copy-modes" { nativeBuildInputs = [ pkgs.e2fsprogs ]; } ''
+            expect() {
+              stat=$(debugfs -R "stat $1" "${image}/rootfs.ext2" 2>/dev/null)
+              echo "$stat" | grep -q "Mode: *$2 " || { echo "$1: want mode $2"; echo "$stat"; exit 1; }
+            }
+            expect /tree/dir 0755
+            expect /tree/dir/file 0644
+            expect /tree/dir/tool 0755
+            touch "$out"
+          '';
         artifact-image-reproducibility =
           let
             pkgs = import nixpkgs { inherit system; };
