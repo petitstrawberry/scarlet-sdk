@@ -194,6 +194,39 @@ support external bindings, selected images and pinned filesystem tools.
 `SOURCE_DATE_EPOCH` to 1980-01-01 UTC. It does
 not build packages, manage the Nix store or implement a kernel derivation.
 
+### Images as Nix values
+
+`lib.mkImages` takes the image sections themselves instead of a project
+manifest. A layer's source is a store path, so nothing names an identity and
+there are no bindings to keep in step with a manifest:
+
+```nix
+scarlet-sdk.lib.mkImages {
+  inherit pkgs sdk;
+  target = "aarch64-unknown-none-elf";
+  images.rootfs = {
+    format = "ext2";
+    layers = [
+      base # a bundle: a list of layers
+      { kind = "copy"; source = "${helloPackage}/bin/hello"; to = "/bin/hello"; }
+      { kind = "archive"; url = "https://..."; sha256 = "<hex>"; format = "tar-zst"; to = "/"; }
+    ];
+  };
+}
+```
+
+A bundle is a list of layers. Lists nest and flatten in order, so a project
+shares bundles as ordinary Nix values, for example as flake outputs, and a
+later layer still overwrites an earlier one. An archive layer is fetched from
+its `url` and `sha256`, or taken from `src`; it stays an archive until
+`compose` unpacks it, because a store path cannot hold the owners, modes and
+device nodes an archive declares. Every other image key is passed through as
+in a manifest. `select` names the images to build, and the remaining arguments
+are those of `lib.mkImage`, which composes the generated manifest.
+
+`nix build .#checks.aarch64-darwin.images-from-nix` compares all five image
+formats, byte for byte, with the same images composed from a manifest.
+
 `nix build .#checks.aarch64-darwin.artifact-image` (use the matching host system)
 exercises read-only store inputs and an independently built userspace artifact.
 `nix build --option sandbox true .#checks.aarch64-darwin.artifact-image-reproducibility`
