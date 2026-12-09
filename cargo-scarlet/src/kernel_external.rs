@@ -670,6 +670,11 @@ fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(
         if let Some(config) = &prepared.cargo_config {
             cmd.arg("--config").arg(config);
         }
+        // Debug info and panic locations would otherwise record the work
+        // directory, which is often a fresh temporary one.
+        cmd.arg("-Ztrim-paths")
+            .args(["--config", "profile.dev.trim-paths=\"all\""])
+            .args(["--config", "profile.release.trim-paths=\"all\""]);
         cmd.arg(verb)
             .arg("--manifest-path")
             .arg(bsp.join("Cargo.toml"))
