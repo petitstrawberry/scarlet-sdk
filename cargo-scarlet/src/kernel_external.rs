@@ -611,7 +611,13 @@ fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(
                 .map_err(|e| e.to_string())?;
         }
     }
-    rewrite_bsp_manifest(&bsp, &prepared.bsp_source, &stage)?;
+    // The generated crate lives inside the BSP's directory, so it is a member
+    // of the BSP workspace. Cargo hashes a member's path relative to the
+    // workspace root into its crate disambiguator, but the absolute path of a
+    // path dependency outside it; the work directory is often a fresh
+    // temporary one, so outside it the kernel's symbols would differ per build.
+    let aggregation = bsp.join(".scarlet/scarlet-modules");
+    rewrite_bsp_manifest(&bsp, &prepared.bsp_source, &aggregation)?;
     let config_dir = bsp.join(".cargo");
     fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
     let config_path = config_dir.join("config.toml");
@@ -637,15 +643,14 @@ fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(
         toml::to_string(&config).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    let aggregation = stage.join(".scarlet/scarlet-modules");
     fs::create_dir_all(aggregation.join("src")).map_err(|e| e.to_string())?;
     let mut aggregation_toml: toml::Value =
         toml::from_str(&render_manifest_cargo_toml(&prepared.manifest, &stage)?)
             .map_err(|e| e.to_string())?;
-    aggregation_toml
-        .as_table_mut()
-        .unwrap()
-        .insert("workspace".into(), toml::Value::Table(Default::default()));
+    // The manifest renders paths relative to a crate at the project's
+    // `.scarlet/scarlet-modules`; every staged source is absolute, so make the
+    // paths absolute again for the crate's actual location.
+    absolutize_dependency_paths(&mut aggregation_toml, &stage.join(".scarlet/scarlet-modules"));
     fs::write(
         aggregation.join("Cargo.toml"),
         toml::to_string(&aggregation_toml).map_err(|e| e.to_string())?,
@@ -804,8 +809,31 @@ fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(
     Ok(())
 }
 
-fn rewrite_bsp_manifest(bsp: &Path, source: &Path, stage: &Path) -> Result<(), String> {
-    fn deps(table: &mut toml::value::Table, source: &Path, stage: &Path) -> Result<(), String> {
+fn absolutize_dependency_paths(manifest: &mut toml::Value, base: &Path) {
+    fn deps(table: &mut toml::value::Table, base: &Path) {
+        for section in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            if let Some(deps) = table.get_mut(section).and_then(toml::Value::as_table_mut) {
+                for spec in deps.iter_mut().filter_map(|(_, spec)| spec.as_table_mut()) {
+                    if let Some(path) = spec.get("path").and_then(toml::Value::as_str) {
+                        let absolute = normalize_path_lexically(&base.join(path));
+                        spec.insert("path".into(), toml::Value::String(absolute.display().to_string()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(table) = manifest.as_table_mut() {
+        deps(table, base);
+        if let Some(targets) = table.get_mut("target").and_then(toml::Value::as_table_mut) {
+            for target in targets.iter_mut().filter_map(|(_, target)| target.as_table_mut()) {
+                deps(target, base);
+            }
+        }
+    }
+}
+
+fn rewrite_bsp_manifest(bsp: &Path, source: &Path, aggregation: &Path) -> Result<(), String> {
+    fn deps(table: &mut toml::value::Table, source: &Path, aggregation: &Path) -> Result<(), String> {
         for section in ["dependencies", "build-dependencies", "dev-dependencies"] {
             if let Some(deps) = table.get_mut(section).and_then(toml::Value::as_table_mut) {
                 for (name, spec) in deps {
@@ -820,9 +848,7 @@ fn rewrite_bsp_manifest(bsp: &Path, source: &Path, stage: &Path) -> Result<(), S
                         {
                             spec.insert(
                                 "path".into(),
-                                toml::Value::String(
-                                    stage.join(".scarlet/scarlet-modules").display().to_string(),
-                                ),
+                                toml::Value::String(aggregation.display().to_string()),
                             );
                             for key in ["git", "branch", "rev", "tag", "registry"] {
                                 spec.remove(key);
@@ -867,13 +893,13 @@ fn rewrite_bsp_manifest(bsp: &Path, source: &Path, stage: &Path) -> Result<(), S
                 .into(),
         );
     }
-    deps(table, source, stage)?;
+    deps(table, source, aggregation)?;
     if let Some(targets) = table.get_mut("target").and_then(toml::Value::as_table_mut) {
         for target in targets
             .iter_mut()
             .filter_map(|(_, value)| value.as_table_mut())
         {
-            deps(target, source, stage)?;
+            deps(target, source, aggregation)?;
         }
     }
     table
