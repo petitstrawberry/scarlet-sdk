@@ -5,6 +5,7 @@ mod image;
 mod inputs;
 mod kernel;
 mod kernel_external;
+mod link_features;
 mod metadata;
 mod model;
 mod source;
@@ -921,6 +922,7 @@ fn run() -> Result<(), String> {
                 &[],
                 false,
             )
+            .map(|_| ())
         }
         Commands::Build {
             project,
@@ -936,17 +938,8 @@ fn run() -> Result<(), String> {
             } else {
                 let project = project.ok_or("--project is required when not using --lsm")?;
                 let project = normalize_project_path(&project)?;
-                let expanded = generate_from_manifest(&project)?;
-                cargo_build_manifest(
-                    &project,
-                    &expanded,
-                    target.as_deref(),
-                    release,
-                    "build",
-                    &[],
-                    locked,
-                )?;
-                inject_ksym_section_manifest(&project, &expanded, target.as_deref(), release)
+                let mut expanded = generate_from_manifest(&project)?;
+                build_kernel(&project, &mut expanded, target.as_deref(), release, locked)
             }
         }
         Commands::Clippy {
@@ -966,6 +959,7 @@ fn run() -> Result<(), String> {
                 &extra_args,
                 false,
             )
+            .map(|_| ())
         }
         Commands::Run {
             project,
@@ -1683,6 +1677,9 @@ struct CargoMetadata {
 struct CargoMetadataPackage {
     id: String,
     name: String,
+    /// `[package.metadata]`, whatever tool it is for.
+    #[serde(default)]
+    metadata: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1702,7 +1699,7 @@ fn metadata_check(
     target: &str,
     kernel_package: &str,
     disabled_kernel_features: &[String],
-) -> Result<(), String> {
+) -> Result<CargoMetadata, String> {
     let mut command = project_cargo_command(cargo_project);
     command
         .arg("metadata")
@@ -1736,7 +1733,8 @@ fn metadata_check(
 
     let metadata: CargoMetadata = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("failed to parse cargo metadata output: {error}"))?;
-    ensure_disabled_kernel_features(&metadata, kernel_package, disabled_kernel_features)
+    ensure_disabled_kernel_features(&metadata, kernel_package, disabled_kernel_features)?;
+    Ok(metadata)
 }
 
 fn ensure_disabled_kernel_features(
@@ -3257,6 +3255,7 @@ args = ["--verify"]
             packages: vec![CargoMetadataPackage {
                 id: "path+file:///kernel#scarlet@0.16.0".to_string(),
                 name: "scarlet".to_string(),
+                metadata: serde_json::Value::Null,
             }],
             resolve: Some(CargoResolve {
                 nodes: vec![CargoResolveNode {

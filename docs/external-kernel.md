@@ -89,6 +89,9 @@ metadata graph is checked for a single selected kernel package and explicitly
 disabled kernel features before compilation. Modules and the kernel must refer
 to the same kernel source; the SDK does not patch dependency manifests in
 read-only source trees to reconcile inconsistent provider inputs.
+A feature the linked image needs (see `link-features` in the
+[contract](1.0-contract.md#project-and-bundle-manifests)) is reported as an error
+instead of being added, because the resolved inputs are frozen.
 
 `kernel resolve` invokes neither Cargo nor the compiler. It generates the same
 version-1 input-file format described in [artifact composition](artifact-composition.md).
