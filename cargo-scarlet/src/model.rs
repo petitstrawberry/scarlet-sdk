@@ -89,6 +89,17 @@ pub(crate) struct ScarletManifest {
     pub(crate) runner: Option<ManifestRunner>,
 }
 
+impl ScarletManifest {
+    /// Enable a kernel feature the project did not name.
+    pub(crate) fn enable_kernel_feature(&mut self, feature: &str) {
+        if let Some(bsp) = &mut self.bsp {
+            bsp.kernel.features.enable(feature);
+        } else if let Some(kernel) = &mut self.kernel {
+            kernel.features.insert(feature.to_string(), true);
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ManifestHooks {
     #[serde(default, rename = "post-image")]
@@ -153,6 +164,15 @@ impl KernelFeatureConfig {
         match self {
             Self::List(features) => features.clone(),
             Self::States(features) => enabled_feature_names(features),
+        }
+    }
+
+    pub(crate) fn enable(&mut self, feature: &str) {
+        match self {
+            Self::List(features) => features.push(feature.to_string()),
+            Self::States(features) => {
+                features.insert(feature.to_string(), true);
+            }
         }
     }
 

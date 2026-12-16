@@ -24,6 +24,11 @@ fn generate_kernel_files(
     expanded: ExpandedManifest,
     project_dir: &Path,
 ) -> Result<ExpandedManifest, String> {
+    write_kernel_files(&expanded.manifest, project_dir)?;
+    Ok(expanded)
+}
+
+fn write_kernel_files(manifest: &ScarletManifest, project_dir: &Path) -> Result<(), String> {
     let generated_root = project_dir.join(".scarlet/scarlet-modules");
     let generated_src = generated_root.join("src");
     let generated_cargo = generated_root.join(".cargo");
@@ -32,8 +37,8 @@ fn generate_kernel_files(
     fs::create_dir_all(&generated_cargo)
         .map_err(|e| format!("failed to create {}: {e}", generated_cargo.display()))?;
 
-    let cargo_toml = render_manifest_cargo_toml(&expanded.manifest, project_dir)?;
-    let lib_rs = render_manifest_lib_rs(&expanded.manifest);
+    let cargo_toml = render_manifest_cargo_toml(manifest, project_dir)?;
+    let lib_rs = render_manifest_lib_rs(manifest);
 
     write_if_changed(&generated_root.join("Cargo.toml"), &cargo_toml)?;
     write_if_changed(&generated_src.join("lib.rs"), &lib_rs)?;
@@ -45,7 +50,7 @@ fn generate_kernel_files(
             .map_err(|e| format!("failed to write {}: {e}", cargo_config_path.display()))?;
     }
 
-    Ok(expanded)
+    Ok(())
 }
 
 pub(crate) fn render_manifest_cargo_toml(
@@ -151,6 +156,67 @@ pub(crate) fn render_cargo_config() -> String {
     out
 }
 
+/// Build the kernel executable with its symbol table.
+///
+/// The kernel may name features that an image needs because of what it links
+/// (see [`link_features`]). Which symbols are linked is known only afterwards,
+/// so the build starts with the project's features and repeats with each such
+/// feature added. Nothing is remembered: when the image stops linking the
+/// symbol, the next build is without the feature again.
+pub(crate) fn build_kernel(
+    project: &Path,
+    expanded: &mut ExpandedManifest,
+    target: Option<&str>,
+    release: bool,
+    locked: bool,
+) -> Result<(), String> {
+    loop {
+        let metadata =
+            cargo_build_manifest(project, expanded, target, release, "build", &[], locked)?;
+        let bsp = manifest_bsp_config(&expanded.manifest, project)?;
+        let rules = link_features::rules(&metadata, bsp.package)?;
+        let binary = kernel_executable(&bsp, target, release)?;
+        if rules.is_empty() || !binary.exists() || !is_elf_binary(&binary)? {
+            break;
+        }
+        let (nm, _) = cross_tools_for_target(&target_triple_from_build_target(
+            target.unwrap_or(&bsp.build_target),
+        )?);
+        let needed = link_features::needed(
+            &metadata,
+            bsp.package,
+            &rules,
+            &bsp.disabled_kernel_features,
+            &link_features::linked_symbols(&nm, &binary)?,
+        );
+        if needed.is_empty() {
+            break;
+        }
+        for (feature, symbol) in &needed {
+            eprintln!(
+                "cargo-scarlet: the image links {symbol}; building again with kernel feature {feature}"
+            );
+            expanded.manifest.enable_kernel_feature(feature);
+        }
+        write_kernel_files(&expanded.manifest, project)?;
+    }
+    inject_ksym_section_manifest(project, expanded, target, release)
+}
+
+fn kernel_executable(
+    bsp: &BspConfig,
+    target: Option<&str>,
+    release: bool,
+) -> Result<PathBuf, String> {
+    let target_triple = target_triple_from_build_target(target.unwrap_or(&bsp.build_target))?;
+    Ok(bsp
+        .root
+        .join("target")
+        .join(target_triple)
+        .join(if release { "release" } else { "debug" })
+        .join("scarlet"))
+}
+
 pub(crate) fn cargo_build_manifest(
     project: &Path,
     expanded: &ExpandedManifest,
@@ -159,14 +225,14 @@ pub(crate) fn cargo_build_manifest(
     subcommand: &str,
     extra_args: &[String],
     locked: bool,
-) -> Result<(), String> {
+) -> Result<CargoMetadata, String> {
     let bsp = manifest_bsp_config(&expanded.manifest, project)?;
     let resolved_target = target
         .map(str::to_string)
         .unwrap_or_else(|| bsp.build_target.clone());
     let target_arg = build_target_arg(&bsp.root, &resolved_target);
 
-    metadata_check(
+    let metadata = metadata_check(
         project,
         &bsp.root,
         &target_arg,
@@ -217,7 +283,7 @@ pub(crate) fn cargo_build_manifest(
         .map_err(|e| format!("failed to run cargo {subcommand}: {e}"))?;
 
     if status.success() {
-        Ok(())
+        Ok(metadata)
     } else {
         Err(format!("cargo {subcommand} failed with status {status}"))
     }

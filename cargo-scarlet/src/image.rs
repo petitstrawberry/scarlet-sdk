@@ -18,16 +18,7 @@ pub(crate) fn build_manifest_image(
     }
 
     if !no_build {
-        cargo_build_manifest(
-            project,
-            &expanded,
-            target.as_deref(),
-            release,
-            "build",
-            &[],
-            locked,
-        )?;
-        inject_ksym_section_manifest(project, &expanded, target.as_deref(), release)?;
+        build_kernel(project, &mut expanded, target.as_deref(), release, locked)?;
     }
 
     let kernel_elf = match kernel_elf {

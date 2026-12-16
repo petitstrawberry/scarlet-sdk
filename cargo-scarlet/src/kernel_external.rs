@@ -796,6 +796,25 @@ fn build(prepared: Prepared, work: &Path, options: BuildOptions<'_>) -> Result<(
     if !artifact.starts_with(&target_dir) || !artifact.is_file() {
         return Err("BSP artifact must be a file in the kernel work directory".into());
     }
+    // The resolved inputs are frozen, so report what `cargo scarlet build` would
+    // add instead of building something the caller did not describe.
+    let rules = link_features::rules(&parsed, &prepared.kernel_package)?;
+    if !rules.is_empty() && is_elf_binary(&artifact)? {
+        let (nm, _) = cross_tools_for_target(&target_triple_from_build_target(&prepared.target)?);
+        if let Some((feature, symbol)) = link_features::needed(
+            &parsed,
+            &prepared.kernel_package,
+            &rules,
+            &prepared.disabled_features,
+            &link_features::linked_symbols(&nm, &artifact)?,
+        )
+        .first()
+        {
+            return Err(format!(
+                "the image links {symbol}, which needs kernel feature `{feature}`: set it in scarlet.toml (false builds without it)"
+            ));
+        }
+    }
     let temporary = work.join("kernel.elf.tmp");
     check_not_symlink(&temporary)?;
     fs::copy(&artifact, &temporary).map_err(|e| e.to_string())?;
