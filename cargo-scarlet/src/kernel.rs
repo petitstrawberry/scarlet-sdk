@@ -200,7 +200,60 @@ pub(crate) fn build_kernel(
         }
         write_kernel_files(&expanded.manifest, project)?;
     }
-    inject_ksym_section_manifest(project, expanded, target, release)
+    inject_ksym_section_manifest(project, expanded, target, release)?;
+    write_stripped_kernel(project, expanded, target, release)
+}
+
+/// Write the kernel without its ELF symbols next to the executable, as
+/// `scarlet.stripped`. The executable itself keeps them for debugging.
+fn write_stripped_kernel(
+    project: &Path,
+    expanded: &ExpandedManifest,
+    target: Option<&str>,
+    release: bool,
+) -> Result<(), String> {
+    let bsp = manifest_bsp_config(&expanded.manifest, project)?;
+    let binary = kernel_executable(&bsp, target, release)?;
+    if !binary.exists() || !is_elf_binary(&binary)? {
+        return Ok(());
+    }
+    let target_triple = target_triple_from_build_target(target.unwrap_or(&bsp.build_target))?;
+    let (_, objcopy) = cross_tools_for_target(&target_triple);
+    let stripped = binary.with_extension("stripped");
+    // A copy from an earlier build must not pass for this one.
+    let _ = fs::remove_file(&stripped);
+    let done = Command::new(&objcopy)
+        .args(["--strip-all", "--remove-section=.ksym"])
+        .arg(&binary)
+        .arg(&stripped)
+        .status()
+        .is_ok_and(|status| status.success());
+    if done {
+        eprintln!("cargo-scarlet: stripped kernel: {}", stripped.display());
+    } else {
+        eprintln!("cargo-scarlet: {objcopy} failed, no stripped kernel written");
+    }
+    Ok(())
+}
+
+/// Whether the image reserves no room for a runtime symbol table: the bounds
+/// its kernel reads the table between are defined and equal. Such a kernel
+/// cannot load modules, so it has no use for the table.
+fn symbol_reservation_is_empty(nm_stdout: &str) -> bool {
+    let address = |wanted: &str| {
+        nm_stdout.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (address, _, name) = (parts.next()?, parts.next()?, parts.next()?);
+            (name == wanted).then(|| u64::from_str_radix(address, 16).ok())?
+        })
+    };
+    match (
+        address("__SCARLET_KSYMS_START"),
+        address("__SCARLET_KSYMS_END"),
+    ) {
+        (Some(start), Some(end)) => start == end,
+        _ => false,
+    }
 }
 
 fn kernel_executable(
@@ -373,6 +426,10 @@ pub(crate) fn inject_ksym_section_manifest(
     }
 
     let stdout = String::from_utf8_lossy(&nm_output.stdout);
+    if symbol_reservation_is_empty(&stdout) {
+        eprintln!("cargo-scarlet: ksym: the image reserves no symbol table, skipping");
+        return Ok(());
+    }
     let mut symbols: Vec<(u64, String)> = Vec::new();
 
     for line in stdout.lines() {
@@ -442,6 +499,19 @@ pub(crate) fn inject_ksym_section_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_reservation_is_empty_only_when_its_bounds_coincide() {
+        let empty = "00000000402aa100 R __SCARLET_KSYMS_END\n\
+                     00000000402aa100 R __SCARLET_KSYMS_START\n\
+                     0000000040200000 T main\n";
+        let reserved = "ffffffff80180000 R __SCARLET_KSYMS_END\n\
+                        ffffffff80100000 R __SCARLET_KSYMS_START\n";
+        assert!(symbol_reservation_is_empty(empty));
+        assert!(!symbol_reservation_is_empty(reserved));
+        // A kernel that does not name the bounds keeps the previous behaviour.
+        assert!(!symbol_reservation_is_empty("0000000040200000 T main\n"));
+    }
 
     #[test]
     fn kernel_configuration_ignores_unavailable_userspace_bundles() {
