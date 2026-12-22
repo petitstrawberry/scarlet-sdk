@@ -3212,8 +3212,6 @@ args = ["--verify"]
     #[cfg(unix)]
     #[test]
     fn post_image_hook_runs_relative_to_project_with_context() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let project = std::env::temp_dir().join(format!(
             "cargo-scarlet-post-image-hook-test-{}",
             std::process::id()
@@ -3221,12 +3219,17 @@ args = ["--verify"]
         let _ = fs::remove_dir_all(&project);
         fs::create_dir_all(project.join("tools")).unwrap();
         let hook_path = project.join("tools/post-image.sh");
-        fs::write(
-            &hook_path,
-            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"$SCARLET_PROJECT_DIR\" \"$SCARLET_TARGET_TRIPLE\" \"$SCARLET_PROFILE\" > hook.out\nprintf '%s\\n' \"$1\" >> hook.out\n",
-        )
-        .unwrap();
-        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"$SCARLET_PROJECT_DIR\" \"$SCARLET_TARGET_TRIPLE\" \"$SCARLET_PROFILE\" > hook.out\nprintf '%s\\n' \"$1\" >> hook.out\n";
+        // Another process writes the script. If this one had it open for writing
+        // while a parallel test forks, the child would hold it open too, and
+        // running it would fail with ETXTBSY.
+        let written = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(script)
+            .arg(&hook_path)
+            .status()
+            .unwrap();
+        assert!(written.success());
 
         let hook = ManifestHook {
             command: "tools/post-image.sh".to_string(),
