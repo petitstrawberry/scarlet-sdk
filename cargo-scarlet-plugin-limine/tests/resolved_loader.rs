@@ -45,8 +45,18 @@ impl Drop for Fixture {
 
 #[test]
 fn request_uses_supplied_efi_without_acquisition_tools() {
+    for (arch, loader) in [
+        ("aarch64", "BOOTAA64.EFI"),
+        ("riscv64", "BOOTRISCV64.EFI"),
+        ("x86_64", "BOOTX64.EFI"),
+    ] {
+        assert_request_uses_supplied_efi(arch, loader);
+    }
+}
+
+fn assert_request_uses_supplied_efi(arch: &str, loader: &str) {
     let f = Fixture::new();
-    let request = serde_json::json!({ "arch":"aarch64", "kernel_elf":f.0.join("kernel"), "initramfs":f.0.join("initramfs"),
+    let request = serde_json::json!({ "arch":arch, "kernel_elf":f.0.join("kernel"), "initramfs":f.0.join("initramfs"),
         "output": f.0.join("boot.img"), "section":{"limine_efi": f.0.join("loader.efi"), "no_fetch":true} });
     let mut child = Command::new(env!("CARGO_BIN_EXE_cargo-scarlet-plugin-limine"))
         .env("PATH", f.0.join("tools"))
@@ -70,7 +80,7 @@ fn request_uses_supplied_efi_without_acquisition_tools() {
     );
     let log = fs::read_to_string(f.0.join("log")).unwrap();
     assert!(log.contains("loader.efi"));
-    assert!(log.contains("::/EFI/BOOT/BOOTAA64.EFI"));
+    assert!(log.contains(&format!("::/EFI/BOOT/{loader}")));
     for name in ["curl", "git", "tar"] {
         assert!(!log.contains(&format!("tools/{name}")));
     }

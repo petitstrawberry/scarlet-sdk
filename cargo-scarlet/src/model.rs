@@ -699,6 +699,7 @@ pub(crate) fn userspace_target_triple(kernel_triple: &str) -> String {
         "aarch64" => "aarch64-unknown-scarlet".to_string(),
         v if v.starts_with("riscv32") => "riscv32gc-unknown-scarlet".to_string(),
         v if v.starts_with("riscv64") => "riscv64gc-unknown-scarlet".to_string(),
+        "x86_64" => "x86_64-unknown-scarlet".to_string(),
         _ => kernel_triple.to_string(),
     }
 }

@@ -94,6 +94,9 @@ enum PluginSource {
 enum Arch {
     Aarch64,
     Riscv64,
+    #[value(name = "x86_64")]
+    #[serde(rename = "x86_64")]
+    X86_64,
 }
 
 struct ArchSpec {
@@ -111,6 +114,7 @@ impl Arch {
         match self {
             Arch::Aarch64 => "aarch64",
             Arch::Riscv64 => "riscv64",
+            Arch::X86_64 => "x86_64",
         }
     }
 
@@ -133,6 +137,15 @@ impl Arch {
                 startup_path: "EFI\\BOOT\\BOOTRISCV64.EFI",
                 default_cmdline: None,
                 extra_config: "    paging_mode: sv48\n",
+            },
+            Arch::X86_64 => ArchSpec {
+                efi_file: "BOOTX64.EFI",
+                image_label: "SCARLET_X64",
+                menu_name: "Scarlet x86-64",
+                initramfs_name: "initramfs-x86_64.cpio",
+                startup_path: "EFI\\BOOT\\BOOTX64.EFI",
+                default_cmdline: Some("console=ttyS0"),
+                extra_config: "",
             },
         }
     }

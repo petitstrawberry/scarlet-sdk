@@ -460,6 +460,7 @@ pub(crate) fn compose_images(
                 let arch_name = match target_triple.split('-').next() {
                     Some("aarch64") => "aarch64",
                     Some(v) if v.starts_with("riscv64") => "riscv64",
+                    Some("x86_64") => "x86_64",
                     _ => &target_triple,
                 };
 
