@@ -2753,7 +2753,7 @@ mod tests {
     }
 
     #[test]
-    fn riscv_project_selects_architecture_assets_and_gc_userspace() {
+    fn project_selects_architecture_assets_and_userspace() {
         for (target, arch, userspace) in [
             (
                 "riscv32ima-unknown-none-elf",
@@ -2775,9 +2775,14 @@ mod tests {
                 "riscv64",
                 "riscv64gc-unknown-scarlet",
             ),
+            (
+                "x86_64-unknown-none-elf",
+                "x86_64",
+                "x86_64-unknown-scarlet",
+            ),
         ] {
             let project = std::env::temp_dir().join(format!(
-                "cargo-scarlet-riscv-project-{}-{target}",
+                "cargo-scarlet-arch-project-{}-{target}",
                 std::process::id()
             ));
             fs::create_dir_all(project.join("bsp/.cargo")).unwrap();

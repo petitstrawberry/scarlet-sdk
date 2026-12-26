@@ -141,6 +141,7 @@ fn native_machine(target: &str) -> Result<u16, String> {
     match target {
         "aarch64-unknown-scarlet" => Ok(183),
         "riscv64gc-unknown-scarlet" => Ok(243),
+        "x86_64-unknown-scarlet" => Ok(62),
         _ => Err(format!("unsupported native app target: {target}")),
     }
 }
@@ -733,6 +734,7 @@ to = "resources/art.png"
         f.build().unwrap();
         let app = f.0.join("player.app");
         assert!(validate(&app, "riscv64gc-unknown-scarlet").is_err());
+        assert!(validate(&app, "x86_64-unknown-scarlet").is_err());
         fs::write(app.join("other.desktop"), "fixture").unwrap();
         assert!(validate(&app, "aarch64-unknown-scarlet").is_err());
         fs::remove_file(app.join("other.desktop")).unwrap();
